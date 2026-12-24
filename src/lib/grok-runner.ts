@@ -1,10 +1,13 @@
 /**
  * 그록빌드를 백그라운드에서 실행하고, 끝나면 Diff 저장·작업 브랜치 push·합동 검토를 합니다.
- * 실행 명령은 .env.local의 GROKBUILD_CMD만 사용합니다. 명령을 추측해 만들지 않습니다.
+ * 실행 명령은 .env.local의 GROKBUILD_CMD를 읽고, 없거나 실행 파일이 없으면
+ * /Users/anyplan/.local/bin/agent 를 씁니다.
  * 키 값과 명령 문자열은 로그·화면에 넣지 않습니다.
  */
 
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import {
   createRun,
   getLatestRun,
@@ -12,6 +15,7 @@ import {
   getRun,
   getSession,
   listRuns,
+  resetSessionRetries,
   updateRun,
   updateSession,
   type Run,
@@ -30,6 +34,8 @@ import { runJointReview } from "@/lib/joint-review";
 
 const LOG_LIMIT = 80_000;
 const runningJobs = new Set<number>();
+/** 기본 실행 파일. 키 값이 아니라 맥미니에 설치된 agent 경로입니다. */
+export const DEFAULT_GROKBUILD_CMD = "/Users/anyplan/.local/bin/agent";
 
 export type GrokRunView = {
   run: Run | null;
@@ -40,10 +46,71 @@ export type GrokRunView = {
   missingCommand: boolean;
 };
 
-/** .env.local에 GROKBUILD_CMD가 있는지만 봅니다. 값은 돌려주지 않습니다. */
+/** 명령 이름이나 경로가 실제로 실행 가능한지만 봅니다. */
+function commandExists(command: string): boolean {
+  if (!command) return false;
+  if (command.includes("/") || command.includes("\\")) {
+    try {
+      fs.accessSync(command, fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  const pathValue = process.env.PATH ?? "";
+  for (const dir of pathValue.split(path.delimiter)) {
+    if (!dir) continue;
+    try {
+      fs.accessSync(path.join(dir, command), fs.constants.X_OK);
+      return true;
+    } catch {
+      // 다음 PATH 칸을 봅니다.
+    }
+  }
+  return false;
+}
+
+/**
+ * 실제로 실행할 명령을 고릅니다.
+ * GROKBUILD_CMD가 있고 그 실행 파일이 있으면 그대로 쓰고,
+ * 없거나 grok처럼 파일이 없으면 기본 agent 경로를 씁니다.
+ * 값은 화면·로그로 돌려주지 않습니다.
+ */
+export function resolveGrokBuildParts(): string[] {
+  const configured = process.env.GROKBUILD_CMD?.trim() ?? "";
+  const configuredParts = splitCommand(configured);
+  let parts: string[] = [];
+  if (configuredParts.length > 0 && commandExists(configuredParts[0])) {
+    parts = configuredParts;
+  } else if (commandExists(DEFAULT_GROKBUILD_CMD)) {
+    parts = [DEFAULT_GROKBUILD_CMD];
+  }
+  return withAgentHeadlessFlags(parts);
+}
+
+/**
+ * agent는 화면 없이 돌리려면 --print와 --trust가 필요합니다.
+ * 이미 들어 있으면 그대로 둡니다. 키 값은 넣지 않습니다.
+ */
+function withAgentHeadlessFlags(parts: string[]): string[] {
+  if (parts.length === 0) return parts;
+  const executable = parts[0];
+  const isAgent =
+    executable === DEFAULT_GROKBUILD_CMD ||
+    executable.endsWith("/agent") ||
+    executable === "agent";
+  if (!isAgent) return parts;
+
+  const next = [...parts];
+  if (!next.includes("--print") && !next.includes("-p")) next.push("--print");
+  if (!next.includes("--trust")) next.push("--trust");
+  return next;
+}
+
+/** 실행할 명령이 있는지만 봅니다. 값은 돌려주지 않습니다. */
 export function hasGrokBuildCmd(): boolean {
-  const value = process.env.GROKBUILD_CMD;
-  return Boolean(value && value.trim().length > 0);
+  return resolveGrokBuildParts().length > 0;
 }
 
 /** 자동 재시도 한도입니다. 없거나 이상하면 2입니다. */
@@ -103,9 +170,13 @@ export function splitCommand(command: string): string[] {
 }
 
 function consecutiveFailures(sessionId: number, excludeRunId?: number): number {
+  const resetAt = getSession(sessionId)?.retry_reset_at ?? null;
   let count = 0;
   for (const run of listRuns(sessionId)) {
     if (excludeRunId && run.id === excludeRunId) continue;
+    const stamp = run.finished_at || run.started_at || "";
+    // 재시도를 초기화한 뒤의 실패만 셉니다. 예전 기록은 지우지 않습니다.
+    if (resetAt && stamp && stamp <= resetAt) break;
     if (run.status === "queued" || run.status === "running") continue;
     if (run.status === "failed" || run.status === "halted") {
       count += 1;
@@ -137,12 +208,10 @@ export function getGrokRunView(sessionId: number): GrokRunView {
   const maxRetries = getMaxAutoRetries();
   const failures = consecutiveFailures(sessionId);
   const canRetry =
-    session.status !== "halted" &&
     session.status !== "running" &&
     Boolean(session.final_prompt) &&
-    failures > 0 &&
-    failures < maxRetries &&
-    run?.status === "failed";
+    (session.status === "halted" ||
+      (failures > 0 && failures < maxRetries && run?.status === "failed"));
 
   return {
     run,
@@ -168,11 +237,11 @@ export function getGrokRunView(sessionId: number): GrokRunView {
 export function startGrokRun(sessionId: number): { runId: number; run: Run } {
   if (!hasGrokBuildCmd()) {
     throw new Error(
-      "GROKBUILD_CMD가 없습니다. .env.local에 실행 명령을 넣어 주세요. 명령은 추측해서 만들지 않습니다.",
+      "실행할 agent를 찾지 못했습니다. /Users/anyplan/.local/bin/agent 경로를 확인해 주세요.",
     );
   }
 
-  const session = getSession(sessionId);
+  let session = getSession(sessionId);
   if (!session) {
     throw new Error("회의를 찾을 수 없습니다.");
   }
@@ -183,7 +252,8 @@ export function startGrokRun(sessionId: number): { runId: number; run: Run } {
     throw new Error("이미 그록빌드가 실행 중입니다.");
   }
   if (session.status === "halted") {
-    throw new Error("연속 실패로 자동 실행이 멈춘 회의입니다.");
+    // 기록은 남기고 재시도만 초기화한 뒤 다시 실행합니다.
+    session = resetSessionRetries(sessionId);
   }
 
   const project = getProject(session.project_id);
@@ -240,11 +310,10 @@ async function executeRun(runId: number): Promise<void> {
         : 1,
     );
 
-    const commandText = process.env.GROKBUILD_CMD?.trim() ?? "";
-    const parts = splitCommand(commandText);
+    const parts = resolveGrokBuildParts();
     if (parts.length === 0) {
       throw new Error(
-        "GROKBUILD_CMD가 없습니다. .env.local에 실행 명령을 넣어 주세요. 명령은 추측해서 만들지 않습니다.",
+        "실행할 agent를 찾지 못했습니다. /Users/anyplan/.local/bin/agent 경로를 확인해 주세요.",
       );
     }
 

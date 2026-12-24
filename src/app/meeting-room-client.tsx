@@ -1341,11 +1341,7 @@ export default function MeetingRoomClient({
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              disabled={
-                !finalPrompt ||
-                currentSession?.status === "running" ||
-                currentSession?.status === "halted"
-              }
+              disabled={!finalPrompt || currentSession?.status === "running"}
               onClick={() => void handleRunGrok()}
               className={BTN_PRIMARY}
             >
@@ -1354,7 +1350,7 @@ export default function MeetingRoomClient({
             {canRetryNow && (grokView?.run?.status === "failed" || grokView?.run?.status === "halted" || reviewFinished) ? (
               <button
                 type="button"
-                disabled={currentSession?.status === "running" || currentSession?.status === "halted"}
+                disabled={currentSession?.status === "running"}
                 onClick={() => void handleRunGrok()}
                 className="rounded-xl bg-amber-500 px-4 py-2 text-sm font-medium text-[#0F1117] disabled:opacity-50"
               >
@@ -1366,7 +1362,7 @@ export default function MeetingRoomClient({
             <p className="text-sm text-red-300">{grokNotice}</p>
           ) : grokView?.missingCommand ? (
             <p className="text-sm text-[#8B949E]">
-              GROKBUILD_CMD가 없습니다. .env.local에 실행 명령을 넣어 주세요. 명령은 추측해서 만들지 않습니다.
+              실행할 agent를 찾지 못했습니다. /Users/anyplan/.local/bin/agent 경로를 확인해 주세요.
             </p>
           ) : null}
         </div>
@@ -1435,7 +1431,7 @@ export default function MeetingRoomClient({
             {canRetryNow ? (
               <button
                 type="button"
-                disabled={currentSession?.status === "running" || currentSession?.status === "halted"}
+                disabled={currentSession?.status === "running"}
                 onClick={() => void handleRunGrok()}
                 className="rounded-xl bg-amber-500 px-4 py-2 text-sm font-medium text-[#0F1117] disabled:opacity-50"
               >

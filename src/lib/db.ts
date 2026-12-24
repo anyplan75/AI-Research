@@ -52,6 +52,8 @@ export type Session = {
   status: SessionStatus;
   final_prompt: string | null;
   created_at: string;
+  /** 재시도를 다시 세기 시작한 시각. 이보다 앞선 실패는 연속 실패로 세지 않습니다. */
+  retry_reset_at: string | null;
 };
 
 export type Message = {
@@ -133,6 +135,7 @@ function ensureSchema(db: Database.Database): void {
       status TEXT NOT NULL CHECK (status IN ('discussing', 'prompt_ready', 'reviewed', 'running', 'halted')),
       final_prompt TEXT,
       created_at TEXT NOT NULL,
+      retry_reset_at TEXT,
       FOREIGN KEY (project_id) REFERENCES projects(id)
     );
 
@@ -165,6 +168,21 @@ function ensureSchema(db: Database.Database): void {
 
   migrateSessionsStatusCheck(db);
   migrateProjectContextColumns(db);
+  migrateSessionRetryResetColumn(db);
+}
+
+/**
+ * 재시도 초기화 시각 컬럼만 더합니다.
+ * 기존 회의·실행 기록은 지우지 않습니다.
+ */
+function migrateSessionRetryResetColumn(db: Database.Database): void {
+  const columns = db.prepare(`PRAGMA table_info(sessions)`).all() as Array<{
+    name: string;
+  }>;
+  const names = new Set(columns.map((column) => column.name));
+  if (!names.has("retry_reset_at")) {
+    db.exec(`ALTER TABLE sessions ADD COLUMN retry_reset_at TEXT`);
+  }
 }
 
 /**
@@ -213,6 +231,7 @@ function migrateSessionsStatusCheck(db: Database.Database): void {
         status TEXT NOT NULL CHECK (status IN ('discussing', 'prompt_ready', 'reviewed', 'running', 'halted')),
         final_prompt TEXT,
         created_at TEXT NOT NULL,
+        retry_reset_at TEXT,
         FOREIGN KEY (project_id) REFERENCES projects(id)
       );
       INSERT INTO sessions_migrated
@@ -240,6 +259,8 @@ export function getDb(): Database.Database {
   ensureSchema(db);
 
   dbInstance = db;
+  // 서버가 다시 켜지면 멈춘 회의의 재시도만 초기화합니다. 기록은 남깁니다.
+  resetHaltedSessionRetries();
   return dbInstance;
 }
 
@@ -294,7 +315,7 @@ export function createProject(input: NewProjectInput): Project {
 const PROJECT_COLUMNS =
   "id, name, repo_url, default_branch, local_path, created_at, context_overview, context_tree, context_file_count, context_total_bytes, context_collected_at";
 const SESSION_COLUMNS =
-  "id, project_id, title, round_number, status, final_prompt, created_at";
+  "id, project_id, title, round_number, status, final_prompt, created_at, retry_reset_at";
 const MESSAGE_COLUMNS =
   "id, session_id, stage, role, content, input_tokens, output_tokens, created_at";
 const RUN_COLUMNS =
@@ -419,7 +440,11 @@ export function createSession(input: NewSessionInput): Session {
 /** 회의 상태나 최종 지시문을 바꿉니다. */
 export function updateSession(
   id: number,
-  patch: { status?: SessionStatus; final_prompt?: string | null },
+  patch: {
+    status?: SessionStatus;
+    final_prompt?: string | null;
+    retry_reset_at?: string | null;
+  },
 ): Session {
   const current = getSession(id);
   if (!current) {
@@ -429,11 +454,14 @@ export function updateSession(
   const db = getDb();
   db.prepare(
     `UPDATE sessions
-     SET status = ?, final_prompt = ?
+     SET status = ?, final_prompt = ?, retry_reset_at = ?
      WHERE id = ?`,
   ).run(
     patch.status ?? current.status,
     patch.final_prompt === undefined ? current.final_prompt : patch.final_prompt,
+    patch.retry_reset_at === undefined
+      ? current.retry_reset_at
+      : patch.retry_reset_at,
     id,
   );
 
@@ -442,6 +470,43 @@ export function updateSession(
     throw new Error("회의를 고친 뒤 다시 읽지 못했습니다.");
   }
   return updated;
+}
+
+/**
+ * 연속 실패로 멈춘 회의를 다시 실행할 수 있게 합니다.
+ * 메시지와 실행 기록은 그대로 두고, 재시도만 지금부터 다시 셉니다.
+ */
+export function resetSessionRetries(id: number): Session {
+  const current = getSession(id);
+  if (!current) {
+    throw new Error("회의를 찾을 수 없습니다.");
+  }
+
+  const nextStatus =
+    current.status === "halted"
+      ? current.final_prompt?.trim()
+        ? "prompt_ready"
+        : "discussing"
+      : current.status;
+
+  return updateSession(id, {
+    status: nextStatus,
+    retry_reset_at: new Date().toISOString(),
+  });
+}
+
+/** 지금 멈춰 있는 회의만 재시도를 초기화합니다. 기록은 지우지 않습니다. */
+export function resetHaltedSessionRetries(): number[] {
+  const db = getDb();
+  const rows = db
+    .prepare(`SELECT id FROM sessions WHERE status = 'halted' ORDER BY id ASC`)
+    .all() as Array<{ id: number }>;
+  const resetIds: number[] = [];
+  for (const row of rows) {
+    resetSessionRetries(row.id);
+    resetIds.push(row.id);
+  }
+  return resetIds;
 }
 
 /** 한 회의의 메시지를 오래된 것부터 읽습니다. */
