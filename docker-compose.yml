@@ -1,0 +1,22 @@
+# 맥미니에서 회의실을 항상 켜 두기 위한 설정입니다.
+# .env.local은 이미지에 넣지 않고, 실행할 때만 환경으로 전달합니다.
+
+services:
+  meeting-room:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ai-research-meeting-room:arm64
+    platform: linux/arm64
+    restart: unless-stopped
+    ports:
+      - "3456:3456"
+    environment:
+      HOSTNAME: "0.0.0.0"
+      PORT: "3456"
+      NODE_ENV: production
+    env_file:
+      - .env.local
+    volumes:
+      - ./data:/app/data
+      - ./.mirror-repos:/app/.mirror-repos

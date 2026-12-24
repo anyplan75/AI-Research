@@ -1,0 +1,12 @@
+# 이미지에 넣지 않을 것들입니다. 비밀 키와 로컬 데이터는 실행 때 연결합니다.
+node_modules
+.next
+.git
+data
+.mirror-repos
+.env
+.env.*
+!.env.example
+npm-debug.log*
+.DS_Store
+coverage
