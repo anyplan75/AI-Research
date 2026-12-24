@@ -569,6 +569,42 @@ export function updateRun(
   return updated;
 }
 
+/** 회의 하나와 그 메시지·실행 기록을 지웁니다. 표 구조는 그대로 둡니다. */
+export function deleteSession(id: number): void {
+  const session = getSession(id);
+  if (!session) {
+    throw new Error("회의를 찾을 수 없습니다.");
+  }
+
+  const db = getDb();
+  const remove = db.transaction(() => {
+    db.prepare(`DELETE FROM runs WHERE session_id = ?`).run(id);
+    db.prepare(`DELETE FROM messages WHERE session_id = ?`).run(id);
+    db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
+  });
+  remove();
+}
+
+/** 프로젝트와 그 안의 회의를 모두 지웁니다. 표 구조는 그대로 둡니다. */
+export function deleteProject(id: number): void {
+  const project = getProject(id);
+  if (!project) {
+    throw new Error("프로젝트를 찾을 수 없습니다.");
+  }
+
+  const db = getDb();
+  const sessions = listSessions(id);
+  const remove = db.transaction(() => {
+    for (const session of sessions) {
+      db.prepare(`DELETE FROM runs WHERE session_id = ?`).run(session.id);
+      db.prepare(`DELETE FROM messages WHERE session_id = ?`).run(session.id);
+    }
+    db.prepare(`DELETE FROM sessions WHERE project_id = ?`).run(id);
+    db.prepare(`DELETE FROM projects WHERE id = ?`).run(id);
+  });
+  remove();
+}
+
 /** 같은 단계·같은 역할의 가장 최근 메시지를 찾습니다. */
 export function findLatestMessage(
   messages: Message[],
