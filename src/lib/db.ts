@@ -20,6 +20,11 @@ export type Project = {
   default_branch: string | null;
   local_path: string | null;
   created_at: string;
+  context_overview: string | null;
+  context_tree: string | null;
+  context_file_count: number | null;
+  context_total_bytes: number | null;
+  context_collected_at: string | null;
 };
 
 /** 회의(세션) 상태. running은 그록빌드 실행 중, halted는 연속 실패로 멈춘 상태입니다. */
@@ -159,6 +164,30 @@ function ensureSchema(db: Database.Database): void {
   `);
 
   migrateSessionsStatusCheck(db);
+  migrateProjectContextColumns(db);
+}
+
+/**
+ * 프로젝트 개요 컬럼만 더합니다.
+ * 기존 projects 줄은 지우지 않습니다.
+ */
+function migrateProjectContextColumns(db: Database.Database): void {
+  const columns = db.prepare(`PRAGMA table_info(projects)`).all() as Array<{
+    name: string;
+  }>;
+  const names = new Set(columns.map((column) => column.name));
+  const additions: Array<[string, string]> = [
+    ["context_overview", "TEXT"],
+    ["context_tree", "TEXT"],
+    ["context_file_count", "INTEGER"],
+    ["context_total_bytes", "INTEGER"],
+    ["context_collected_at", "TEXT"],
+  ];
+  for (const [name, type] of additions) {
+    if (!names.has(name)) {
+      db.exec(`ALTER TABLE projects ADD COLUMN ${name} ${type}`);
+    }
+  }
 }
 
 /**
@@ -219,7 +248,7 @@ export function listProjects(): Project[] {
   const db = getDb();
   return db
     .prepare(
-      `SELECT id, name, repo_url, default_branch, local_path, created_at
+      `SELECT ${PROJECT_COLUMNS}
        FROM projects
        ORDER BY id DESC`,
     )
@@ -249,7 +278,7 @@ export function createProject(input: NewProjectInput): Project {
 
   const created = db
     .prepare(
-      `SELECT id, name, repo_url, default_branch, local_path, created_at
+      `SELECT ${PROJECT_COLUMNS}
        FROM projects
        WHERE id = ?`,
     )
@@ -263,7 +292,7 @@ export function createProject(input: NewProjectInput): Project {
 }
 
 const PROJECT_COLUMNS =
-  "id, name, repo_url, default_branch, local_path, created_at";
+  "id, name, repo_url, default_branch, local_path, created_at, context_overview, context_tree, context_file_count, context_total_bytes, context_collected_at";
 const SESSION_COLUMNS =
   "id, project_id, title, round_number, status, final_prompt, created_at";
 const MESSAGE_COLUMNS =
@@ -278,6 +307,38 @@ export function updateProjectLocalPath(id: number, localPath: string): Project {
   const updated = getProject(id);
   if (!updated) {
     throw new Error("프로젝트 경로를 저장한 뒤 다시 읽지 못했습니다.");
+  }
+  return updated;
+}
+
+/** 수집한 프로젝트 구조 개요를 기존 줄에 덮어 저장합니다. */
+export function saveProjectContext(
+  id: number,
+  input: {
+    overview: string;
+    tree: string;
+    fileCount: number;
+    totalBytes: number;
+    collectedAt: string;
+  },
+): Project {
+  const db = getDb();
+  db.prepare(
+    `UPDATE projects
+     SET context_overview = ?, context_tree = ?, context_file_count = ?,
+         context_total_bytes = ?, context_collected_at = ?
+     WHERE id = ?`,
+  ).run(
+    input.overview,
+    input.tree,
+    input.fileCount,
+    input.totalBytes,
+    input.collectedAt,
+    id,
+  );
+  const updated = getProject(id);
+  if (!updated) {
+    throw new Error("프로젝트 개요를 저장한 뒤 다시 읽지 못했습니다.");
   }
   return updated;
 }

@@ -52,6 +52,16 @@ type TreeEntry = {
   size: number | null;
 };
 
+type ProjectContextView = {
+  ready: boolean;
+  reason: string | null;
+  fileCount: number;
+  totalBytes: number;
+  treePreview: string;
+  overview: string;
+  collectedAt: string | null;
+};
+
 type ScreenshotItem = {
   name: string;
   mimeType: string;
@@ -79,6 +89,27 @@ const PROVIDER_SHORT: Record<ProviderUsage["provider"], string> = {
 
 function formatUsd(value: number): string {
   return `$${value.toFixed(4)}`;
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+const PROJECT_CONTEXT_HEADER = "===== 프로젝트 구조와 핵심 문서 =====";
+const CHECKED_FILES_HEADER = "===== 체크한 파일 =====";
+
+/** 저장된 회의 컨텍스트에서 체크한 파일 본문만 화면에 남깁니다. */
+function visibleCheckedFilesContext(saved: string): string {
+  const text = saved.trim();
+  if (!text) return "";
+  const checkedAt = text.indexOf(CHECKED_FILES_HEADER);
+  if (checkedAt >= 0) {
+    return text.slice(checkedAt + CHECKED_FILES_HEADER.length).trim();
+  }
+  if (text.includes(PROJECT_CONTEXT_HEADER)) return "";
+  return text;
 }
 
 const PROVIDER_LABEL: Record<OpinionTab, string> = {
@@ -210,6 +241,10 @@ export default function MeetingRoomClient({
   const [tree, setTree] = useState<TreeEntry[]>([]);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [syncedAt, setSyncedAt] = useState<string | null>(null);
+  const [projectContext, setProjectContext] = useState<ProjectContextView | null>(
+    null,
+  );
+  const [structurePreviewOpen, setStructurePreviewOpen] = useState(false);
   const [diffSummary, setDiffSummary] = useState("");
   const [errorLog, setErrorLog] = useState("");
   const [screenshots, setScreenshots] = useState<ScreenshotItem[]>([]);
@@ -272,6 +307,7 @@ export default function MeetingRoomClient({
   useEffect(() => {
     if (!selectedProjectId) return;
     void loadTree(selectedProjectId);
+    void loadProjectContext(selectedProjectId);
   }, [selectedProjectId]);
 
   useEffect(() => {
@@ -363,7 +399,7 @@ export default function MeetingRoomClient({
     setAgenda(savedAgenda?.content ?? "");
     setCodeContext(
       savedCode && savedCode.content !== EMPTY_CODE_PLACEHOLDER
-        ? savedCode.content
+        ? visibleCheckedFilesContext(savedCode.content)
         : "",
     );
     setFeedback(savedNote?.content ?? "");
@@ -578,6 +614,7 @@ export default function MeetingRoomClient({
           setSelectedSessionId(null);
           setCurrentSession(null);
           setMessages([]);
+          setProjectContext(null);
         }
       } else {
         const session = pendingDelete.session;
@@ -691,6 +728,23 @@ export default function MeetingRoomClient({
     if (treeData.syncedAt) setSyncedAt(treeData.syncedAt);
   }
 
+  async function loadProjectContext(projectId: number) {
+    try {
+      const response = await fetch(`/api/projects/${projectId}/context`);
+      const data = (await response.json()) as {
+        context?: ProjectContextView;
+        error?: string;
+      };
+      if (!response.ok || !data.context) {
+        setProjectContext(null);
+        return;
+      }
+      setProjectContext(data.context);
+    } catch {
+      setProjectContext(null);
+    }
+  }
+
   async function handleSyncCode() {
     if (!selectedProjectId) {
       setError("먼저 프로젝트를 골라 주세요.");
@@ -711,6 +765,7 @@ export default function MeetingRoomClient({
       }
       setSyncedAt(data.syncedAt ?? new Date().toISOString());
       await loadTree(selectedProjectId);
+      await loadProjectContext(selectedProjectId);
       await refreshLists();
     } catch (caught) {
       setError(
@@ -1103,6 +1158,9 @@ export default function MeetingRoomClient({
       {workspaceStep === 1 ? (
         <div className={`${CARD} grid gap-4 p-5`}>
           <h3 className="text-lg font-semibold">안건 입력</h3>
+          <span className="w-fit rounded-full border border-emerald-500/40 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-300">
+            자동 포함됨: 프로젝트 구조 + README/설정 파일
+          </span>
           <textarea
             value={agenda}
             onChange={(event) => setAgenda(event.target.value)}
@@ -1388,6 +1446,24 @@ export default function MeetingRoomClient({
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         {rightTab === "code" ? (
           <div className="grid gap-4">
+            <div className={`${CARD} grid gap-2 p-3`}>
+              <p className="text-sm text-[#E6EDF3]">
+                파일 {selectedProjectId && projectContext?.ready ? projectContext.fileCount : 0}개
+                {" · "}
+                총 용량{" "}
+                {selectedProjectId && projectContext?.ready
+                  ? formatByteSize(projectContext.totalBytes)
+                  : "아직 없음"}
+              </p>
+              <button
+                type="button"
+                disabled={!selectedProjectId || !projectContext?.ready}
+                onClick={() => setStructurePreviewOpen(true)}
+                className={BTN_GHOST}
+              >
+                프로젝트 구조 미리보기
+              </button>
+            </div>
             <p className="break-words text-xs text-[#8B949E]">
               {selectedProject?.repo_url || "저장소 주소가 없습니다."}
             </p>
@@ -1724,6 +1800,29 @@ export default function MeetingRoomClient({
 
             <div className="flex justify-end">
               <button type="button" className={BTN_GHOST} onClick={() => setProjectModalOpen(false)}>
+                닫기
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {structurePreviewOpen ? (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4">
+          <div className={`${CARD} grid max-h-[80vh] w-full max-w-lg gap-4 overflow-hidden p-5`}>
+            <h2 className="text-lg font-semibold">프로젝트 구조 미리보기</h2>
+            <p className="text-xs text-[#8B949E]">
+              최대 깊이 4까지 보여 줍니다. 비밀 파일과 차단 폴더는 이름만 표시합니다.
+            </p>
+            <pre className="max-h-[50vh] overflow-auto rounded-xl border border-[#2A313C] bg-[#0F1117] p-3 text-xs leading-5 text-[#C9D1D9]">
+              {projectContext?.treePreview || "보여 줄 구조가 없습니다."}
+            </pre>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                className={BTN_GHOST}
+                onClick={() => setStructurePreviewOpen(false)}
+              >
                 닫기
               </button>
             </div>
