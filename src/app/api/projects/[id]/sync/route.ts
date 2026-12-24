@@ -73,6 +73,7 @@ export async function POST(
       project: updated,
       syncedAt: result.syncedAt,
       branch: result.branch,
+      notice: result.notice,
       context,
     });
   } catch (error) {

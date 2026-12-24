@@ -248,14 +248,187 @@ function isGitRepo(dir: string): boolean {
   return fs.existsSync(path.join(dir, ".git"));
 }
 
+/** README만 있는 기본 브랜치와 구분하려고, 실제 소스 파일이 있는지 셉니다. */
+function countSourceFiles(rootDir: string): number {
+  let count = 0;
+
+  function walk(currentDir: string): void {
+    if (count >= 8) return;
+    let items: fs.Dirent[] = [];
+    try {
+      items = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      if (count >= 8) return;
+      if (item.name === ".git" || item.name === ".meeting-sync.json") continue;
+      const fullPath = path.join(currentDir, item.name);
+      if (item.isDirectory()) {
+        if (isBlockedDirectoryName(item.name)) continue;
+        walk(fullPath);
+        continue;
+      }
+      if (!item.isFile()) continue;
+      const relative = path.relative(rootDir, fullPath).replace(/\\/g, "/");
+      if (inspectRelativePath(relative).blocked) continue;
+      const base = item.name.toLowerCase();
+      if (base === "readme.md" || base === "readme") continue;
+      count += 1;
+    }
+  }
+
+  walk(rootDir);
+  return count;
+}
+
+async function remoteBranchExists(
+  mirrorDir: string,
+  branch: string,
+  token: string,
+): Promise<boolean> {
+  try {
+    await runGitLocal(["rev-parse", "--verify", `origin/${branch}`], mirrorDir, token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function fetchAllRemoteBranches(mirrorDir: string, token: string): Promise<void> {
+  await runGit(["remote", "set-branches", "origin", "*"], { cwd: mirrorDir, token });
+  await runGit(
+    ["fetch", "--depth=50", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+    { cwd: mirrorDir, token },
+  );
+}
+
+async function listRemoteBranches(
+  mirrorDir: string,
+  token: string,
+): Promise<Array<{ name: string; committedAt: number }>> {
+  const raw = await runGitLocal(
+    [
+      "for-each-ref",
+      "--format=%(refname:short) %(committerdate:unix)",
+      "refs/remotes/origin",
+    ],
+    mirrorDir,
+    token,
+  );
+  const branches: Array<{ name: string; committedAt: number }> = [];
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const space = trimmed.lastIndexOf(" ");
+    if (space <= 0) continue;
+    const shortName = trimmed.slice(0, space);
+    const committedAt = Number(trimmed.slice(space + 1));
+    if (!shortName.startsWith("origin/") || shortName === "origin/HEAD") continue;
+    const name = shortName.slice("origin/".length);
+    if (!name || name.includes("..")) continue;
+    branches.push({
+      name,
+      committedAt: Number.isFinite(committedAt) ? committedAt : 0,
+    });
+  }
+  return branches.sort((a, b) => b.committedAt - a.committedAt);
+}
+
+async function branchHasSourceFiles(
+  mirrorDir: string,
+  branch: string,
+  token: string,
+): Promise<boolean> {
+  try {
+    const raw = await runGitLocal(
+      ["ls-tree", "-r", "--name-only", `origin/${branch}`],
+      mirrorDir,
+      token,
+    );
+    return raw
+      .split("\n")
+      .map((line) => line.trim())
+      .some((file) => {
+        if (!file) return false;
+        const base = file.split("/").pop()?.toLowerCase() ?? "";
+        if (base === "readme.md" || base === "readme") return false;
+        return !inspectRelativePath(file).blocked;
+      });
+  } catch {
+    return false;
+  }
+}
+
+async function checkoutRemoteBranch(
+  mirrorDir: string,
+  branch: string,
+  token: string,
+): Promise<void> {
+  await runGitLocal(["checkout", "-B", branch, `origin/${branch}`], mirrorDir, token);
+  await runGit(["reset", "--hard", `origin/${branch}`], {
+    cwd: mirrorDir,
+    token,
+  });
+}
+
+/**
+ * 기본 브랜치가 main/master 중 무엇인지, 그리고 실제 코드가 있는 브랜치를 고릅니다.
+ * PR을 main에 합치지 않은 저장소는 기본 브랜치에 README만 있을 수 있습니다.
+ */
+async function chooseSyncBranch(
+  mirrorDir: string,
+  preferred: string,
+  token: string,
+): Promise<{ branch: string; notice: string | null }> {
+  const candidates = [preferred];
+  if (preferred !== "main") candidates.push("main");
+  if (preferred !== "master") candidates.push("master");
+
+  let defaultBranch: string | null = null;
+  for (const name of candidates) {
+    if (await remoteBranchExists(mirrorDir, name, token)) {
+      defaultBranch = name;
+      break;
+    }
+  }
+  if (!defaultBranch) {
+    throw new Error(
+      `기본 브랜치 ${preferred}를 찾지 못했습니다. main 또는 master가 있는지 확인해 주세요.`,
+    );
+  }
+
+  if (await branchHasSourceFiles(mirrorDir, defaultBranch, token)) {
+    return { branch: defaultBranch, notice: null };
+  }
+
+  const remotes = await listRemoteBranches(mirrorDir, token);
+  for (const remote of remotes) {
+    if (remote.name === defaultBranch) continue;
+    if (remote.name.startsWith("ai-run/")) continue;
+    if (await branchHasSourceFiles(mirrorDir, remote.name, token)) {
+      return {
+        branch: remote.name,
+        notice: `기본 브랜치 ${defaultBranch}에는 README만 있어, 코드가 있는 ${remote.name} 브랜치를 불러왔습니다.`,
+      };
+    }
+  }
+
+  return {
+    branch: defaultBranch,
+    notice: `기본 브랜치 ${defaultBranch}에 README 말고는 보여 줄 소스 파일이 없습니다.`,
+  };
+}
+
 /**
  * 처음이면 clone --depth=50,
- * 이미 있으면 fetch 후 origin/<branch>로 맞춥니다.
+ * 이미 있으면 모든 브랜치를 받은 뒤 코드가 있는 브랜치로 맞춥니다.
  */
 export async function syncProjectRepo(project: Project): Promise<{
   localPath: string;
   syncedAt: string;
   branch: string;
+  notice: string | null;
 }> {
   if (isDirectLocalProject(project) && project.local_path) {
     const workDir = resolveLocalProjectPath(project.local_path);
@@ -270,7 +443,11 @@ export async function syncProjectRepo(project: Project): Promise<{
     }
     const syncedAt = new Date().toISOString();
     writeSyncMeta(localMetaPath(project.id), { syncedAt, branch });
-    return { localPath: workDir, syncedAt, branch };
+    const notice =
+      countSourceFiles(workDir) === 0
+        ? "연결한 폴더에 README 말고는 보여 줄 소스 파일이 없습니다."
+        : null;
+    return { localPath: workDir, syncedAt, branch, notice };
   }
 
   const token = readGithubToken();
@@ -282,7 +459,7 @@ export async function syncProjectRepo(project: Project): Promise<{
   }
 
   const remoteUrl = normalizeGithubUrl(project.repo_url);
-  const branch = normalizeBranch(project.default_branch);
+  const preferred = normalizeBranch(project.default_branch);
   const baseDir = getReposBaseDir();
   const mirrorDir = getProjectMirrorDir(project.id);
 
@@ -292,23 +469,25 @@ export async function syncProjectRepo(project: Project): Promise<{
     if (fs.existsSync(mirrorDir)) {
       fs.rmSync(mirrorDir, { recursive: true, force: true });
     }
+    // --depth는 기본적으로 한 브랜치만 받으므로, 다른 작업 브랜치도 같이 받습니다.
     await runGit(
-      ["clone", "--depth=50", "--branch", branch, remoteUrl, mirrorDir],
+      ["clone", "--depth=50", "--no-single-branch", remoteUrl, mirrorDir],
       { token },
     );
-  } else {
-    await runGit(["fetch"], { cwd: mirrorDir, token });
-    // 작업 브랜치에 남아 있으면 기본 브랜치로 돌아간 뒤 맞춥니다.
-    await runGitLocal(["checkout", "-B", branch, `origin/${branch}`], mirrorDir, token);
-    await runGit(["reset", "--hard", `origin/${branch}`], {
-      cwd: mirrorDir,
-      token,
-    });
   }
 
+  await fetchAllRemoteBranches(mirrorDir, token);
+  const chosen = await chooseSyncBranch(mirrorDir, preferred, token);
+  await checkoutRemoteBranch(mirrorDir, chosen.branch, token);
+
   const syncedAt = new Date().toISOString();
-  writeSyncMeta(metaPath(mirrorDir), { syncedAt, branch });
-  return { localPath: mirrorDir, syncedAt, branch };
+  writeSyncMeta(metaPath(mirrorDir), { syncedAt, branch: chosen.branch });
+  return {
+    localPath: mirrorDir,
+    syncedAt,
+    branch: chosen.branch,
+    notice: chosen.notice,
+  };
 }
 
 function walkTree(rootDir: string, currentDir: string, entries: TreeEntry[]): void {
@@ -544,11 +723,12 @@ export async function checkoutRunBranch(
     await syncProjectRepo(project);
   }
 
-  const baseBranch = normalizeBranch(project.default_branch);
+  const baseBranch =
+    readSyncMeta(project.id)?.branch || normalizeBranch(project.default_branch);
   const branchName = makeRunBranchName(sessionId, tryNumber);
   assertSafePushBranch(branchName);
 
-  // 기본 브랜치의 최신 내용에서 작업 브랜치를 만듭니다.
+  // 마지막으로 불러온 코드 브랜치에서 작업 브랜치를 만듭니다.
   await runGit(["fetch", "origin", baseBranch], { cwd: mirrorDir, token });
   await runGitLocal(["checkout", "-B", baseBranch, `origin/${baseBranch}`], mirrorDir, token);
   await runGitLocal(["checkout", "-B", branchName], mirrorDir, token);

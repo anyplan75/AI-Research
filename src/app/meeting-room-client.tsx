@@ -241,6 +241,8 @@ export default function MeetingRoomClient({
   const [tree, setTree] = useState<TreeEntry[]>([]);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [syncedAt, setSyncedAt] = useState<string | null>(null);
+  const [syncedBranch, setSyncedBranch] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [projectContext, setProjectContext] = useState<ProjectContextView | null>(
     null,
   );
@@ -522,6 +524,8 @@ export default function MeetingRoomClient({
       setTree([]);
       setSelectedPaths([]);
       setSyncedAt(null);
+      setSyncedBranch(null);
+      setSyncNotice(null);
       setDiffSummary("");
       if (input.local_path) {
         const syncRes = await fetch(`/api/projects/${data.project.id}/sync`, {
@@ -711,9 +715,13 @@ export default function MeetingRoomClient({
     ]);
     const syncData = (await syncRes.json()) as {
       syncedAt?: string | null;
+      branch?: string | null;
       error?: string;
     };
-    if (syncRes.ok) setSyncedAt(syncData.syncedAt ?? null);
+    if (syncRes.ok) {
+      setSyncedAt(syncData.syncedAt ?? null);
+      setSyncedBranch(syncData.branch ?? null);
+    }
 
     const treeData = (await treeRes.json()) as {
       files?: TreeEntry[];
@@ -722,6 +730,12 @@ export default function MeetingRoomClient({
     };
     if (!treeRes.ok) {
       setTree([]);
+      // 아직 한 번도 불러오지 않은 경우는 안내 문구만 두고, 불러온 뒤 실패는 바로 보여 줍니다.
+      if (syncData.syncedAt) {
+        const message = treeData.error || "파일 목록을 읽지 못했습니다.";
+        setError(message);
+        showToast(message);
+      }
       return;
     }
     setTree(treeData.files ?? []);
@@ -758,19 +772,45 @@ export default function MeetingRoomClient({
       });
       const data = (await response.json()) as {
         syncedAt?: string;
+        branch?: string;
+        notice?: string | null;
         error?: string;
       };
       if (!response.ok) {
         throw new Error(data.error || "코드를 불러오지 못했습니다.");
       }
       setSyncedAt(data.syncedAt ?? new Date().toISOString());
+      setSyncedBranch(data.branch ?? null);
+      setSyncNotice(data.notice ?? null);
       await loadTree(selectedProjectId);
       await loadProjectContext(selectedProjectId);
       await refreshLists();
-    } catch (caught) {
-      setError(
-        caught instanceof Error ? caught.message : "코드를 불러오지 못했습니다.",
+      const treeRes = await fetch(`/api/projects/${selectedProjectId}/tree`);
+      const treeData = (await treeRes.json()) as {
+        files?: TreeEntry[];
+        error?: string;
+      };
+      if (!treeRes.ok) {
+        throw new Error(treeData.error || "파일 목록을 읽지 못했습니다.");
+      }
+      const visibleFiles = (treeData.files ?? []).filter(
+        (file) => !file.blocked && !file.path.endsWith("/"),
       );
+      if (visibleFiles.length === 0) {
+        throw new Error(
+          data.notice ||
+            "코드는 불러왔지만 보여 줄 파일이 없습니다. 민감 파일만 있거나 저장소가 비어 있습니다.",
+        );
+      }
+      showToast(
+        data.notice ||
+          `코드 ${visibleFiles.length}개 파일을 불러왔습니다.`,
+      );
+    } catch (caught) {
+      const message =
+        caught instanceof Error ? caught.message : "코드를 불러오지 못했습니다.";
+      setError(message);
+      showToast(message);
     } finally {
       setBusy(false);
     }
@@ -1480,7 +1520,13 @@ export default function MeetingRoomClient({
               {syncedAt
                 ? new Date(syncedAt).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" })
                 : "아직 없음"}
+              {syncedBranch ? ` · 브랜치 ${syncedBranch}` : ""}
             </p>
+            {syncNotice ? (
+              <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                {syncNotice}
+              </p>
+            ) : null}
             <div className={`${CARD} p-3`}>
               <h3 className="text-sm font-semibold">참고 파일 선택</h3>
               {tree.length === 0 ? (
