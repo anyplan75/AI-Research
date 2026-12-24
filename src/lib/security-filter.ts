@@ -14,6 +14,10 @@ const BLOCKED_DIR_NAMES = new Set([
   ".git",
   "dist",
   ".next",
+  ".mirror-repos",
+  "data",
+  ".derivedData",
+  "build",
 ]);
 
 export type FileFilterResult = {

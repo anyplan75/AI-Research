@@ -15,12 +15,12 @@ import {
   isBlockedDirectoryName,
   resolveInsideRoot,
 } from "@/lib/security-filter";
-import type { Project } from "@/lib/db";
+import { getProject, type Project } from "@/lib/db";
 
 const execFileAsync = promisify(execFile);
 
 const GIT_TIMEOUT_MS = 60_000;
-const MAX_TREE_FILES = 800;
+const MAX_TREE_FILES = 4000;
 const MAX_DIFF_CHARS = 20_000;
 
 export type SyncMeta = {
@@ -97,8 +97,78 @@ function metaPath(mirrorDir: string): string {
   return path.join(mirrorDir, ".meeting-sync.json");
 }
 
+/** 로컬 폴더 연결의 동기화 기록은 사용자 폴더가 아니라 data/ 아래에 둡니다. */
+function localMetaPath(projectId: number): string {
+  const dir = path.join(process.cwd(), "data", "local-sync");
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, `project-${projectId}.json`);
+}
+
+function isInsideDir(parentDir: string, targetDir: string): boolean {
+  const parent = path.resolve(parentDir);
+  const target = path.resolve(targetDir);
+  const prefix = parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`;
+  return target === parent || target.startsWith(prefix);
+}
+
+/** 사용자가 직접 연결한 로컬 폴더인지 봅니다. 미러 폴더는 여기에 해당하지 않습니다. */
+export function isDirectLocalProject(project: Project): boolean {
+  if (!project.local_path || project.local_path.trim().length === 0) return false;
+  const resolved = path.resolve(project.local_path);
+  if (isInsideDir(getReposBaseDir(), resolved)) return false;
+  try {
+    if (resolved === getProjectMirrorDir(project.id)) return false;
+  } catch {
+    // 프로젝트 번호가 이상하면 미러 경로와 비교하지 않습니다.
+  }
+  return true;
+}
+
+/** 로컬 폴더 경로를 확인하고, 서버가 실제로 볼 수 있는 절대 경로를 돌려줍니다. */
+export function resolveLocalProjectPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    throw new Error("로컬 폴더 경로를 입력해 주세요.");
+  }
+  if (!path.isAbsolute(trimmed)) {
+    throw new Error("로컬 폴더는 절대 경로로 입력해 주세요.");
+  }
+
+  const resolved = path.resolve(trimmed);
+  let real = resolved;
+  try {
+    real = fs.realpathSync(resolved);
+  } catch {
+    throw new Error(
+      "로컬 폴더를 찾을 수 없습니다. 회의실 서버가 볼 수 있는 경로인지 확인해 주세요.",
+    );
+  }
+
+  if (!fs.existsSync(real) || !fs.statSync(real).isDirectory()) {
+    throw new Error("로컬 경로는 폴더여야 합니다.");
+  }
+  return real;
+}
+
+/** 파일 트리와 Diff를 읽을 실제 작업 폴더입니다. */
+export function getProjectWorkDir(projectId: number): string {
+  const project = getProject(projectId);
+  if (project && isDirectLocalProject(project) && project.local_path) {
+    return resolveLocalProjectPath(project.local_path);
+  }
+  return getProjectMirrorDir(projectId);
+}
+
+function metaFileForProject(projectId: number): string {
+  const project = getProject(projectId);
+  if (project && isDirectLocalProject(project)) {
+    return localMetaPath(projectId);
+  }
+  return metaPath(getProjectMirrorDir(projectId));
+}
+
 export function readSyncMeta(projectId: number): SyncMeta | null {
-  const file = metaPath(getProjectMirrorDir(projectId));
+  const file = metaFileForProject(projectId);
   if (!fs.existsSync(file)) return null;
   try {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as SyncMeta;
@@ -109,8 +179,8 @@ export function readSyncMeta(projectId: number): SyncMeta | null {
   }
 }
 
-function writeSyncMeta(mirrorDir: string, meta: SyncMeta): void {
-  fs.writeFileSync(metaPath(mirrorDir), JSON.stringify(meta), "utf8");
+function writeSyncMeta(file: string, meta: SyncMeta): void {
+  fs.writeFileSync(file, JSON.stringify(meta), "utf8");
 }
 
 /** GitHub 주소만 허용하고, 주소에 토큰을 넣지 않은 깨끗한 주소를 돌려줍니다. */
@@ -187,6 +257,22 @@ export async function syncProjectRepo(project: Project): Promise<{
   syncedAt: string;
   branch: string;
 }> {
+  if (isDirectLocalProject(project) && project.local_path) {
+    const workDir = resolveLocalProjectPath(project.local_path);
+    let branch = normalizeBranch(project.default_branch);
+    if (isGitRepo(workDir)) {
+      try {
+        const current = (await runGitLocal(["rev-parse", "--abbrev-ref", "HEAD"], workDir)).trim();
+        if (current && current !== "HEAD") branch = current;
+      } catch {
+        // 브랜치를 못 읽어도 폴더 연결은 유지합니다.
+      }
+    }
+    const syncedAt = new Date().toISOString();
+    writeSyncMeta(localMetaPath(project.id), { syncedAt, branch });
+    return { localPath: workDir, syncedAt, branch };
+  }
+
   const token = readGithubToken();
   if (!token) {
     throw new Error("GITHUB_TOKEN이 없습니다. .env.local에 넣어 주세요.");
@@ -221,7 +307,7 @@ export async function syncProjectRepo(project: Project): Promise<{
   }
 
   const syncedAt = new Date().toISOString();
-  writeSyncMeta(mirrorDir, { syncedAt, branch });
+  writeSyncMeta(metaPath(mirrorDir), { syncedAt, branch });
   return { localPath: mirrorDir, syncedAt, branch };
 }
 
@@ -274,13 +360,18 @@ export function listProjectTree(projectId: number): {
   files: TreeEntry[];
   syncedAt: string | null;
 } {
-  const mirrorDir = getProjectMirrorDir(projectId);
-  if (!isGitRepo(mirrorDir)) {
+  const project = getProject(projectId);
+  const workDir = getProjectWorkDir(projectId);
+  const local = Boolean(project && isDirectLocalProject(project));
+  if (!local && !isGitRepo(workDir)) {
+    throw new Error("아직 코드를 불러오지 않았습니다. 먼저 최신 코드 불러오기를 눌러 주세요.");
+  }
+  if (!fs.existsSync(workDir)) {
     throw new Error("아직 코드를 불러오지 않았습니다. 먼저 최신 코드 불러오기를 눌러 주세요.");
   }
 
   const files: TreeEntry[] = [];
-  walkTree(mirrorDir, mirrorDir, files);
+  walkTree(workDir, workDir, files);
   files.sort((a, b) => a.path.localeCompare(b.path, "ko"));
   return { files, syncedAt: readSyncMeta(projectId)?.syncedAt ?? null };
 }
@@ -290,8 +381,13 @@ export function readProjectFiles(
   projectId: number,
   relativePaths: string[],
 ): FileReadResult[] {
-  const mirrorDir = getProjectMirrorDir(projectId);
-  if (!isGitRepo(mirrorDir)) {
+  const project = getProject(projectId);
+  const workDir = getProjectWorkDir(projectId);
+  const local = Boolean(project && isDirectLocalProject(project));
+  if (!local && !isGitRepo(workDir)) {
+    throw new Error("아직 코드를 불러오지 않았습니다.");
+  }
+  if (!fs.existsSync(workDir)) {
     throw new Error("아직 코드를 불러오지 않았습니다.");
   }
 
@@ -306,7 +402,7 @@ export function readProjectFiles(
       };
     }
 
-    const fullPath = resolveInsideRoot(mirrorDir, relativePath);
+    const fullPath = resolveInsideRoot(workDir, relativePath);
     if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
       return {
         path: relativePath,
@@ -342,25 +438,27 @@ export function readProjectFiles(
 
 /** 최근 커밋의 변경 요약을 읽습니다. git diff HEAD~1 HEAD */
 export async function readLatestDiff(projectId: number): Promise<string> {
-  const token = readGithubToken();
-  if (!token) {
-    throw new Error("GITHUB_TOKEN이 없습니다. .env.local에 넣어 주세요.");
+  const project = getProject(projectId);
+  const workDir = getProjectWorkDir(projectId);
+  const local = Boolean(project && isDirectLocalProject(project));
+  if (!local) {
+    const token = readGithubToken();
+    if (!token) {
+      throw new Error("GITHUB_TOKEN이 없습니다. .env.local에 넣어 주세요.");
+    }
   }
 
-  const mirrorDir = getProjectMirrorDir(projectId);
-  if (!isGitRepo(mirrorDir)) {
-    throw new Error("아직 코드를 불러오지 않았습니다. 먼저 최신 코드 불러오기를 눌러 주세요.");
+  if (!isGitRepo(workDir)) {
+    throw new Error(
+      local
+        ? "이 로컬 폴더는 git 저장소가 아니라 Diff를 읽을 수 없습니다."
+        : "아직 코드를 불러오지 않았습니다. 먼저 최신 코드 불러오기를 눌러 주세요.",
+    );
   }
 
   try {
-    const stat = await runGit(["diff", "--stat", "HEAD~1", "HEAD"], {
-      cwd: mirrorDir,
-      token,
-    });
-    const patch = await runGit(["diff", "HEAD~1", "HEAD"], {
-      cwd: mirrorDir,
-      token,
-    });
+    const stat = await runGitLocal(["diff", "--stat", "HEAD~1", "HEAD"], workDir);
+    const patch = await runGitLocal(["diff", "HEAD~1", "HEAD"], workDir);
     const summary = `${stat.trim()}\n\n${patch.trim()}`.trim();
     if (!summary) return "(최근 변경 내역이 비어 있습니다.)";
     if (summary.length > MAX_DIFF_CHARS) {
@@ -372,7 +470,7 @@ export async function readLatestDiff(projectId: number): Promise<string> {
     if (message.includes("HEAD~1") || message.includes("unknown revision")) {
       return "(이전 커밋이 없어 Diff를 만들 수 없습니다.)";
     }
-    throw new Error(maskSecrets(message, token));
+    throw new Error(maskSecrets(message));
   }
 }
 
@@ -424,6 +522,18 @@ export async function checkoutRunBranch(
   sessionId: number,
   tryNumber: number,
 ): Promise<{ branchName: string; mirrorDir: string; baseBranch: string }> {
+  if (isDirectLocalProject(project)) {
+    const workDir = getProjectWorkDir(project.id);
+    if (!isGitRepo(workDir)) {
+      throw new Error("로컬 폴더가 git 저장소가 아니라 작업 브랜치를 만들 수 없습니다.");
+    }
+    const baseBranch = normalizeBranch(project.default_branch);
+    const branchName = makeRunBranchName(sessionId, tryNumber);
+    assertSafePushBranch(branchName);
+    await runGitLocal(["checkout", "-B", branchName], workDir);
+    return { branchName, mirrorDir: workDir, baseBranch };
+  }
+
   const token = readGithubToken();
   if (!token) {
     throw new Error("GITHUB_TOKEN이 없습니다. .env.local에 넣어 주세요.");
@@ -502,13 +612,13 @@ export async function pushRunBranch(
   }
   assertSafePushBranch(branchName);
 
-  const mirrorDir = getProjectMirrorDir(project.id);
-  if (!isGitRepo(mirrorDir)) {
+  const workDir = getProjectWorkDir(project.id);
+  if (!isGitRepo(workDir)) {
     throw new Error("아직 코드를 불러오지 않았습니다.");
   }
 
   await runGit(["push", "-u", "origin", branchName], {
-    cwd: mirrorDir,
+    cwd: workDir,
     token,
   });
 }

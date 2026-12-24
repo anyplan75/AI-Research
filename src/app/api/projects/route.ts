@@ -4,6 +4,7 @@
  */
 
 import { createProject, listProjects } from "@/lib/db";
+import { resolveLocalProjectPath } from "@/lib/git-sync";
 
 export async function GET() {
   try {
@@ -32,17 +33,25 @@ export async function POST(request: Request) {
       );
     }
 
+    const localPath = body.local_path?.trim()
+      ? resolveLocalProjectPath(body.local_path)
+      : undefined;
+
     const project = createProject({
       name: body.name,
       repo_url: body.repo_url,
       default_branch: body.default_branch,
-      local_path: body.local_path,
+      local_path: localPath,
     });
 
     return Response.json({ project }, { status: 201 });
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "프로젝트를 저장하지 못했습니다.";
-    return Response.json({ error: message }, { status: 500 });
+    const status =
+      message.includes("로컬 폴더") || message.includes("절대 경로") || message.includes("폴더여야")
+        ? 400
+        : 500;
+    return Response.json({ error: message }, { status });
   }
 }

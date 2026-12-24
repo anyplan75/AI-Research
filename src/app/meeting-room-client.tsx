@@ -13,6 +13,15 @@ type MobileTab = "list" | "meet" | "tools";
 type OpinionTab = "gemini" | "chatgpt" | "claude";
 type RightTab = "code" | "runs" | "logs";
 type WorkspaceStep = 1 | 2 | 3 | 4;
+type ProjectModalTab = "github" | "local";
+
+type GithubRepoItem = {
+  fullName: string;
+  name: string;
+  htmlUrl: string;
+  defaultBranch: string;
+  private: boolean;
+};
 
 type AiHealthResult = {
   provider: "gemini" | "chatgpt" | "claude";
@@ -181,9 +190,14 @@ export default function MeetingRoomClient({
   const [rightTab, setRightTab] = useState<RightTab>("code");
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [sessionModalOpen, setSessionModalOpen] = useState(false);
+  const [projectModalTab, setProjectModalTab] = useState<ProjectModalTab>("github");
+  const [githubRepos, setGithubRepos] = useState<GithubRepoItem[]>([]);
+  const [githubReposError, setGithubReposError] = useState<string | null>(null);
+  const [githubReposLoading, setGithubReposLoading] = useState(false);
+  const [repoQuery, setRepoQuery] = useState("");
+  const [localPath, setLocalPath] = useState("");
 
   const [projectName, setProjectName] = useState("");
-  const [repoUrl, setRepoUrl] = useState("");
   const [defaultBranch, setDefaultBranch] = useState("main");
   const [sessionTitle, setSessionTitle] = useState("");
   const [agenda, setAgenda] = useState("");
@@ -206,13 +220,19 @@ export default function MeetingRoomClient({
   const [health, setHealth] = useState<AiHealthReport | null>(null);
   const loadSeq = useRef(0);
 
-  const projectSessions = useMemo(
-    () =>
-      sessions.filter((item) =>
-        selectedProjectId ? item.project_id === selectedProjectId : true,
-      ),
-    [sessions, selectedProjectId],
-  );
+  const filteredGithubRepos = useMemo(() => {
+    const query = repoQuery.trim().toLowerCase();
+    if (!query) return githubRepos;
+    return githubRepos.filter((item) => item.fullName.toLowerCase().includes(query));
+  }, [githubRepos, repoQuery]);
+  const canOpenFollowUp =
+    Boolean(selectedProjectId) &&
+    Boolean(
+      currentSession &&
+        (currentSession.status === "prompt_ready" ||
+          currentSession.status === "reviewed" ||
+          currentSession.final_prompt),
+    );
 
   const round1Opinions = {
     gemini: latestMessage(messages, "round1", "gemini"),
@@ -402,27 +422,57 @@ export default function MeetingRoomClient({
     }
   }
 
-  async function handleCreateProject(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function loadGithubRepos() {
+    setGithubReposLoading(true);
+    setGithubReposError(null);
+    try {
+      const response = await fetch("/api/github/repos");
+      const data = (await response.json()) as {
+        repos?: GithubRepoItem[];
+        error?: string;
+      };
+      if (!response.ok) {
+        throw new Error(data.error || "저장소 목록을 읽지 못했습니다.");
+      }
+      setGithubRepos(data.repos ?? []);
+    } catch (caught) {
+      setGithubRepos([]);
+      setGithubReposError(
+        caught instanceof Error ? caught.message : "저장소 목록을 읽지 못했습니다.",
+      );
+    } finally {
+      setGithubReposLoading(false);
+    }
+  }
+
+  async function openProjectModal() {
+    setProjectModalOpen(true);
+    setProjectModalTab("github");
+    setRepoQuery("");
+    await loadGithubRepos();
+  }
+
+  async function registerProject(input: {
+    name: string;
+    repo_url?: string;
+    default_branch?: string;
+    local_path?: string;
+  }) {
     setError(null);
     setBusy(true);
     try {
       const response = await fetch("/api/projects", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: projectName,
-          repo_url: repoUrl,
-          default_branch: defaultBranch,
-        }),
+        body: JSON.stringify(input),
       });
       const data = (await response.json()) as { project?: Project; error?: string };
       if (!response.ok || !data.project) {
         throw new Error(data.error || "프로젝트를 저장하지 못했습니다.");
       }
       setProjectName("");
-      setRepoUrl("");
       setDefaultBranch("main");
+      setLocalPath("");
       setProjectModalOpen(false);
       await refreshLists();
       setSelectedProjectId(data.project.id);
@@ -433,6 +483,14 @@ export default function MeetingRoomClient({
       setSelectedPaths([]);
       setSyncedAt(null);
       setDiffSummary("");
+      if (input.local_path) {
+        const syncRes = await fetch(`/api/projects/${data.project.id}/sync`, {
+          method: "POST",
+        });
+        if (syncRes.ok) {
+          await loadTree(data.project.id);
+        }
+      }
     } catch (caught) {
       setError(
         caught instanceof Error ? caught.message : "프로젝트를 저장하지 못했습니다.",
@@ -440,6 +498,23 @@ export default function MeetingRoomClient({
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleRegisterGithubRepo(repo: GithubRepoItem) {
+    await registerProject({
+      name: repo.fullName,
+      repo_url: repo.htmlUrl,
+      default_branch: repo.defaultBranch,
+    });
+  }
+
+  async function handleCreateLocalProject(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await registerProject({
+      name: projectName,
+      local_path: localPath,
+      default_branch: defaultBranch,
+    });
   }
 
   async function handleCreateSession(event: FormEvent<HTMLFormElement>) {
@@ -810,7 +885,7 @@ export default function MeetingRoomClient({
       <div className="grid grid-cols-2 gap-2">
         <button
           type="button"
-          onClick={() => setProjectModalOpen(true)}
+          onClick={() => void openProjectModal()}
           className={BTN_PRIMARY}
         >
           + 새 프로젝트
@@ -825,93 +900,111 @@ export default function MeetingRoomClient({
         </button>
       </div>
 
-      <ul className="space-y-2">
+      <ul className="space-y-3">
         {projects.length === 0 ? (
           <li className="text-sm text-[#8B949E]">아직 프로젝트가 없습니다.</li>
         ) : (
-          projects.map((project) => (
-            <li key={project.id} className="group relative">
-              <button
-                type="button"
-                onClick={() => {
-                  loadSeq.current += 1;
-                  setSelectedProjectId(project.id);
-                  setSelectedSessionId(null);
-                  setCurrentSession(null);
-                  setMessages([]);
-                  setWorkspaceStep(1);
-                }}
-                className={`w-full rounded-xl border px-3 py-3 pr-12 text-left text-sm leading-5 ${
-                  selectedProjectId === project.id
-                    ? "border-emerald-500 bg-emerald-500/10"
-                    : "border-[#2A313C] bg-[#161B22]"
-                }`}
-              >
-                <span className="block whitespace-normal break-words">{project.name}</span>
-              </button>
-              <button
-                type="button"
-                aria-label={`${project.name} 삭제`}
-                onClick={() => void handleDeleteProject(project)}
-                className="absolute right-2 top-2 rounded-lg px-2 py-1 text-xs text-[#8B949E] opacity-100 hover:bg-red-500/20 hover:text-red-300 lg:opacity-0 lg:group-hover:opacity-100"
-              >
-                삭제
-              </button>
-            </li>
-          ))
-        )}
-      </ul>
-
-      <ul className="space-y-2">
-        {projectSessions.length === 0 ? (
-          <li className="text-sm text-[#8B949E]">이 프로젝트의 회차가 없습니다.</li>
-        ) : (
-          projectSessions.map((session) => (
-            <li key={session.id} className="group relative">
-              <button
-                type="button"
-                onClick={() => {
-                  void loadSession(session.id)
-                    .then(() => setMobileTab("meet"))
-                    .catch((caught: unknown) => {
-                      setError(
-                        caught instanceof Error
-                          ? caught.message
-                          : "회의를 읽지 못했습니다.",
-                      );
-                    });
-                }}
-                className={`w-full rounded-xl border px-3 py-3 pr-12 text-left text-sm ${
-                  selectedSessionId === session.id
-                    ? "border-blue-500 bg-blue-500/10"
-                    : "border-[#2A313C] bg-[#161B22]"
-                }`}
-              >
-                <span className="block whitespace-normal break-words font-medium">
-                  {session.round_number}회 · {session.title}
-                </span>
-                <span
-                  className={`mt-2 inline-block rounded-full px-2 py-0.5 text-xs ${
-                    session.status === "running"
-                      ? "bg-amber-500/20 text-amber-300"
-                      : session.status === "halted"
-                        ? "bg-red-500/20 text-red-300"
-                        : "bg-[#0F1117] text-[#8B949E]"
-                  }`}
-                >
-                  {STATUS_LABEL[session.status]}
-                </span>
-              </button>
-              <button
-                type="button"
-                aria-label={`${session.title} 삭제`}
-                onClick={() => void handleDeleteSession(session)}
-                className="absolute right-2 top-2 rounded-lg px-2 py-1 text-xs text-[#8B949E] opacity-100 hover:bg-red-500/20 hover:text-red-300 lg:opacity-0 lg:group-hover:opacity-100"
-              >
-                삭제
-              </button>
-            </li>
-          ))
+          projects.map((project) => {
+            const sessionsForProject = sessions.filter(
+              (item) => item.project_id === project.id,
+            );
+            const selected = selectedProjectId === project.id;
+            return (
+              <li key={project.id} className="space-y-2">
+                <div className="group relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      loadSeq.current += 1;
+                      setSelectedProjectId(project.id);
+                      setSelectedSessionId(null);
+                      setCurrentSession(null);
+                      setMessages([]);
+                      setWorkspaceStep(1);
+                    }}
+                    className={`w-full rounded-xl border px-3 py-3 pr-12 text-left text-sm leading-5 ${
+                      selected
+                        ? "border-emerald-500 bg-emerald-500/10"
+                        : "border-[#2A313C] bg-[#161B22]"
+                    }`}
+                  >
+                    <span className="block whitespace-normal break-words">{project.name}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`${project.name} 삭제`}
+                    onClick={() => void handleDeleteProject(project)}
+                    className="absolute right-2 top-2 rounded-lg px-2 py-1 text-xs text-[#8B949E] opacity-100 hover:bg-red-500/20 hover:text-red-300 lg:opacity-0 lg:group-hover:opacity-100"
+                  >
+                    삭제
+                  </button>
+                </div>
+                {selected ? (
+                  <ul className="ml-2 space-y-2 border-l border-[#2A313C] pl-3">
+                    {sessionsForProject.length === 0 ? (
+                      <li className="text-sm text-[#8B949E]">이 프로젝트의 회차가 없습니다.</li>
+                    ) : (
+                      sessionsForProject.map((session) => (
+                        <li key={session.id} className="group relative">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void loadSession(session.id)
+                                .then(() => setMobileTab("meet"))
+                                .catch((caught: unknown) => {
+                                  setError(
+                                    caught instanceof Error
+                                      ? caught.message
+                                      : "회의를 읽지 못했습니다.",
+                                  );
+                                });
+                            }}
+                            className={`w-full rounded-xl border px-3 py-3 pr-12 text-left text-sm ${
+                              selectedSessionId === session.id
+                                ? "border-blue-500 bg-blue-500/10"
+                                : "border-[#2A313C] bg-[#161B22]"
+                            }`}
+                          >
+                            <span className="block whitespace-normal break-words font-medium">
+                              {session.round_number}회 · {session.title}
+                            </span>
+                            <span
+                              className={`mt-2 inline-block rounded-full px-2 py-0.5 text-xs ${
+                                session.status === "running"
+                                  ? "bg-amber-500/20 text-amber-300"
+                                  : session.status === "halted"
+                                    ? "bg-red-500/20 text-red-300"
+                                    : "bg-[#0F1117] text-[#8B949E]"
+                              }`}
+                            >
+                              {STATUS_LABEL[session.status]}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`${session.title} 삭제`}
+                            onClick={() => void handleDeleteSession(session)}
+                            className="absolute right-2 top-2 rounded-lg px-2 py-1 text-xs text-[#8B949E] opacity-100 hover:bg-red-500/20 hover:text-red-300 lg:opacity-0 lg:group-hover:opacity-100"
+                          >
+                            삭제
+                          </button>
+                        </li>
+                      ))
+                    )}
+                    <li>
+                      <button
+                        type="button"
+                        onClick={() => setSessionModalOpen(true)}
+                        className={`w-full ${BTN_GHOST}`}
+                      >
+                        + 새 회차
+                      </button>
+                    </li>
+                  </ul>
+                ) : null}
+              </li>
+            );
+          })
         )}
       </ul>
 
@@ -985,6 +1078,21 @@ export default function MeetingRoomClient({
       </div>
 
       {progressBar}
+
+      {canOpenFollowUp ? (
+        <div className={`${CARD} flex flex-wrap items-center justify-between gap-3 p-4`}>
+          <p className="text-sm text-[#8B949E]">
+            이 회차는 다시 볼 수 있습니다. 이어서 새 회의를 열려면 새 회차를 만드세요.
+          </p>
+          <button
+            type="button"
+            onClick={() => setSessionModalOpen(true)}
+            className={BTN_PRIMARY}
+          >
+            + 새 회차
+          </button>
+        </div>
+      ) : null}
 
       {workspaceStep === 1 ? (
         <div className={`${CARD} grid gap-4 p-5`}>
@@ -1524,39 +1632,96 @@ export default function MeetingRoomClient({
 
       {projectModalOpen ? (
         <div className="fixed inset-0 z-30 flex items-center justify-center bg-black/60 p-4">
-          <form
-            className={`${CARD} grid w-full max-w-md gap-3 p-5`}
-            onSubmit={(event) => void handleCreateProject(event)}
-          >
+          <div className={`${CARD} grid w-full max-w-lg gap-4 p-5`}>
             <h2 className="text-lg font-semibold">새 프로젝트</h2>
-            <input
-              required
-              value={projectName}
-              onChange={(event) => setProjectName(event.target.value)}
-              className={INPUT}
-              placeholder="프로젝트 이름"
-            />
-            <input
-              value={repoUrl}
-              onChange={(event) => setRepoUrl(event.target.value)}
-              className={INPUT}
-              placeholder="https://github.com/owner/repo"
-            />
-            <input
-              value={defaultBranch}
-              onChange={(event) => setDefaultBranch(event.target.value)}
-              className={INPUT}
-              placeholder="main"
-            />
-            <div className="flex justify-end gap-2">
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setProjectModalTab("github")}
+                className={projectModalTab === "github" ? BTN_PRIMARY : BTN_GHOST}
+              >
+                GitHub 저장소 불러오기
+              </button>
+              <button
+                type="button"
+                onClick={() => setProjectModalTab("local")}
+                className={projectModalTab === "local" ? BTN_PRIMARY : BTN_GHOST}
+              >
+                로컬 폴더 직접 연결
+              </button>
+            </div>
+
+            {projectModalTab === "github" ? (
+              <div className="grid gap-3">
+                <input
+                  value={repoQuery}
+                  onChange={(event) => setRepoQuery(event.target.value)}
+                  className={INPUT}
+                  placeholder="저장소 이름 검색"
+                />
+                {githubReposLoading ? (
+                  <p className="text-sm text-[#8B949E]">저장소 목록을 읽는 중...</p>
+                ) : githubReposError ? (
+                  <p className="text-sm text-red-300">{githubReposError}</p>
+                ) : filteredGithubRepos.length === 0 ? (
+                  <p className="text-sm text-[#8B949E]">보여 줄 저장소가 없습니다.</p>
+                ) : (
+                  <ul className="max-h-72 space-y-2 overflow-y-auto">
+                    {filteredGithubRepos.map((repo) => (
+                      <li key={repo.fullName}>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleRegisterGithubRepo(repo)}
+                          className="w-full rounded-xl border border-[#2A313C] bg-[#0F1117] px-3 py-3 text-left text-sm hover:border-emerald-500"
+                        >
+                          <span className="block break-words font-medium">{repo.fullName}</span>
+                          <span className="mt-1 block text-xs text-[#8B949E]">
+                            {repo.private ? "비공개" : "공개"} · {repo.defaultBranch}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            ) : (
+              <form
+                className="grid gap-3"
+                onSubmit={(event) => void handleCreateLocalProject(event)}
+              >
+                <input
+                  required
+                  value={projectName}
+                  onChange={(event) => setProjectName(event.target.value)}
+                  className={INPUT}
+                  placeholder="프로젝트 이름"
+                />
+                <input
+                  required
+                  value={localPath}
+                  onChange={(event) => setLocalPath(event.target.value)}
+                  className={INPUT}
+                  placeholder="/Users/anyplan/Dev/프로젝트폴더"
+                />
+                <input
+                  value={defaultBranch}
+                  onChange={(event) => setDefaultBranch(event.target.value)}
+                  className={INPUT}
+                  placeholder="main"
+                />
+                <button type="submit" disabled={busy} className={BTN_PRIMARY}>
+                  연결하기
+                </button>
+              </form>
+            )}
+
+            <div className="flex justify-end">
               <button type="button" className={BTN_GHOST} onClick={() => setProjectModalOpen(false)}>
                 닫기
               </button>
-              <button type="submit" disabled={busy} className={BTN_PRIMARY}>
-                만들기
-              </button>
             </div>
-          </form>
+          </div>
         </div>
       ) : null}
 
