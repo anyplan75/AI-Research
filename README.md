@@ -1,6 +1,6 @@
 # 3사 AI 합동 회의실
 
-맥미니 Tailscale 사설망에서 Gemini, ChatGPT, Claude와 함께 회의하기 위한 웹 앱입니다. 지금은 1단계 뼈대입니다.
+맥미니 Tailscale 사설망에서 Gemini, ChatGPT, Claude와 함께 회의하기 위한 웹 앱입니다. 지금은 2단계로, 3사 토론과 최종 지시문 만들기를 할 수 있습니다.
 
 ## 실행
 
