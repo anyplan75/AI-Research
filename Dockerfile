@@ -3,9 +3,9 @@
 
 FROM node:22-bookworm-slim
 
-# git: 저장소 미러링, python3/make/g++: better-sqlite3 빌드에 필요합니다.
+# git·ca-certificates: 저장소 미러링, python3/make/g++: better-sqlite3 빌드에 필요합니다.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends git python3 make g++ \
+  && apt-get install -y --no-install-recommends git ca-certificates python3 make g++ \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
