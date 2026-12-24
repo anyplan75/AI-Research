@@ -46,6 +46,18 @@ export const CLAUDE_ROUND1_SYSTEM = `
 ${COMMON_RULES}
 `.trim();
 
+/** 간단 검토: 1차 의견을 짧게 묶어 종합만 적습니다. */
+export const CLAUDE_SIMPLE_SUMMARY_SYSTEM = `
+당신은 3사 AI 합동 회의실의 종합 정리 담당입니다.
+1차에서 세 모델이 낸 의견과 사용자 중간 개입을 모아, 10줄 안팎으로 핵심만 한국어로 정리합니다.
+
+규칙:
+- 그록빌드 지시문 형식은 쓰지 않습니다.
+- 결정된 방향, 남은 쟁점, 주의할 파일·위험만 적습니다.
+- 인사말 없이 본문만 출력합니다.
+${COMMON_RULES}
+`.trim();
+
 /** 2차 회의: Claude가 최종 그록빌드 실행 지시문 1개를 만듭니다. */
 export const CLAUDE_ROUND2_SYSTEM = `
 당신은 3사 AI 합동 회의실의 최종 지시문 작성자입니다.
@@ -103,8 +115,61 @@ export type Round2UserInput = {
   userFeedback: string;
 };
 
+export type SimpleSummaryInput = {
+  agenda: string;
+  codeContext: string;
+  geminiOpinion: string;
+  chatgptOpinion: string;
+  claudeOpinion: string;
+  userFeedback: string;
+  priorSummary?: string;
+  fileMentions?: string[];
+};
+
+/** 간단 검토(짧은 종합) 때 Claude에게 보내는 메시지입니다. */
+export function buildSimpleSummaryUserPrompt(input: SimpleSummaryInput): string {
+  const feedback = input.userFeedback.trim();
+  const files =
+    input.fileMentions && input.fileMentions.length > 0
+      ? input.fileMentions.join(", ")
+      : "(파일 이름 추출 없음)";
+
+  return [
+    "아래 자료로 짧은 종합만 작성해 주세요.",
+    input.priorSummary
+      ? `\n## 이전에 저장된 결론 요약\n${input.priorSummary.trim()}`
+      : "",
+    "",
+    "## 안건",
+    input.agenda.trim(),
+    "",
+    "## 코드·구조 컨텍스트 (요약)",
+    input.codeContext.trim().slice(0, 4000) || "(비어 있음)",
+    "",
+    "## 언급된 파일",
+    files,
+    "",
+    "## Gemini 1차",
+    input.geminiOpinion.trim() || "(없음)",
+    "",
+    "## ChatGPT 1차",
+    input.chatgptOpinion.trim() || "(없음)",
+    "",
+    "## Claude 1차",
+    input.claudeOpinion.trim() || "(없음)",
+    "",
+    "## 사용자 중간 개입",
+    feedback.length > 0 ? feedback : "(없음)",
+  ].join("\n");
+}
+
+export type Round2UserInputCompact = Round2UserInput & {
+  priorSummary?: string;
+  fileMentions?: string[];
+};
+
 /** 2차 회의 때 Claude에게 보내는 사용자 메시지입니다. */
-export function buildRound2UserPrompt(input: Round2UserInput): string {
+export function buildRound2UserPrompt(input: Round2UserInputCompact): string {
   const feedback = input.userFeedback.trim();
   const codeContext = input.codeContext.trim();
 
@@ -128,6 +193,12 @@ export function buildRound2UserPrompt(input: Round2UserInput): string {
     "",
     "## 사용자 중간 개입",
     feedback.length > 0 ? feedback : "(사용자가 추가 방향을 넣지 않았습니다.)",
+    input.priorSummary
+      ? `\n## 저장된 결론 요약\n${input.priorSummary.trim()}`
+      : "",
+    input.fileMentions && input.fileMentions.length > 0
+      ? `\n## 언급된 파일\n${input.fileMentions.join(", ")}`
+      : "",
   ].join("\n");
 }
 

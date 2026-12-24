@@ -10,9 +10,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
-  canSendToAi,
+  AI_FILE_MAX_BYTES,
   inspectRelativePath,
   isBlockedDirectoryName,
+  looksBinary,
   resolveInsideRoot,
 } from "@/lib/security-filter";
 import { getProject, type Project } from "@/lib/db";
@@ -40,6 +41,8 @@ export type FileReadResult = {
   blocked: boolean;
   reason: string | null;
   content: string | null;
+  /** 100KB보다 크지만 앞부분만 보낸 경우 */
+  partial?: boolean;
 };
 
 /** GitHub Git HTTPS가 받는 Basic 인증 값을 만듭니다. 토큰 원문은 넣지 않습니다. */
@@ -592,17 +595,33 @@ export function readProjectFiles(
     }
 
     const buffer = fs.readFileSync(fullPath);
-    const aiCheck = canSendToAi({
-      relativePath,
-      size: buffer.length,
-      content: buffer,
-    });
-    if (aiCheck.blocked) {
+    if (looksBinary(buffer)) {
       return {
         path: relativePath,
         blocked: true,
-        reason: aiCheck.reason,
+        reason: "바이너리 파일",
         content: null,
+      };
+    }
+
+    const filterOnly = inspectRelativePath(relativePath);
+    if (filterOnly.blocked) {
+      return {
+        path: relativePath,
+        blocked: true,
+        reason: filterOnly.reason,
+        content: null,
+      };
+    }
+
+    if (buffer.length > AI_FILE_MAX_BYTES) {
+      const partial = buffer.subarray(0, AI_FILE_MAX_BYTES).toString("utf8");
+      return {
+        path: relativePath,
+        blocked: false,
+        reason: null,
+        content: `${partial}\n\n(일부만 포함됨: 파일 앞 100KB만 보냈습니다.)`,
+        partial: true,
       };
     }
 

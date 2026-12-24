@@ -6,6 +6,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { CHECKED_CONTEXT_TOTAL_MAX_BYTES } from "@/lib/ai-config";
 import { getProject, saveProjectContext, type Project } from "@/lib/db";
 import { getProjectWorkDir } from "@/lib/git-sync";
 import {
@@ -361,30 +362,66 @@ export function extractCheckedFilesContext(saved: string): string {
  * 회의 때 모든 모델에게 보낼 코드 컨텍스트를 만듭니다.
  * 앞에 프로젝트 구조와 핵심 문서를 넣고, 체크한 파일 전체 내용은 그 뒤에 붙입니다.
  */
+export type MergeDiscussContextOptions = {
+  /** false면 프로젝트 구조·핵심 문서를 넣지 않습니다. */
+  includeOverview?: boolean;
+};
+
+/**
+ * 체크한 파일 본문이 전체 상한을 넘으면 뒤쪽부터 잘라 냅니다.
+ * 화면과 AI에 같은 안내 문구를 붙일 때 씁니다.
+ */
+export function trimCheckedFilesContext(checked: string): {
+  text: string;
+  truncated: boolean;
+} {
+  const raw = checked.trim();
+  if (!raw) return { text: "", truncated: false };
+  const bytes = Buffer.byteLength(raw, "utf8");
+  if (bytes <= CHECKED_CONTEXT_TOTAL_MAX_BYTES) {
+    return { text: raw, truncated: false };
+  }
+  const slice = Buffer.from(raw, "utf8")
+    .subarray(0, CHECKED_CONTEXT_TOTAL_MAX_BYTES)
+    .toString("utf8");
+  return {
+    text: `${slice}\n\n(일부만 포함됨: 체크한 파일 합계가 ${formatByteSize(CHECKED_CONTEXT_TOTAL_MAX_BYTES)} 상한을 넘어 앞부분만 보냈습니다.)`,
+    truncated: true,
+  };
+}
+
 export function mergeDiscussCodeContext(
   projectId: number,
   checkedFilesContext: string,
+  options: MergeDiscussContextOptions = {},
 ): string {
+  const includeOverview = options.includeOverview !== false;
   let overview = "";
-  try {
-    const snapshot = collectProjectContext(projectId);
-    overview = snapshot.overview.trim();
-    if (!overview && snapshot.reason) {
-      overview = `(프로젝트 구조를 아직 넣지 못했습니다. ${snapshot.reason})`;
+  if (includeOverview) {
+    try {
+      const snapshot = collectProjectContext(projectId);
+      overview = snapshot.overview.trim();
+      if (!overview && snapshot.reason) {
+        overview = `(프로젝트 구조를 아직 넣지 못했습니다. ${snapshot.reason})`;
+      }
+    } catch (error) {
+      const reason =
+        error instanceof Error ? error.message : "프로젝트 구조를 읽지 못했습니다.";
+      overview = `(프로젝트 구조를 아직 넣지 못했습니다. ${reason})`;
     }
-  } catch (error) {
-    const reason =
-      error instanceof Error ? error.message : "프로젝트 구조를 읽지 못했습니다.";
-    overview = `(프로젝트 구조를 아직 넣지 못했습니다. ${reason})`;
   }
 
-  const checked = extractCheckedFilesContext(checkedFilesContext);
+  const checkedRaw = extractCheckedFilesContext(checkedFilesContext);
+  const checked = trimCheckedFilesContext(checkedRaw).text;
   const parts: string[] = [];
   if (overview) {
     parts.push(PROJECT_CONTEXT_HEADER, overview);
   }
   if (checked) {
     parts.push("", CHECKED_FILES_HEADER, checked);
+  }
+  if (!includeOverview && !checked) {
+    parts.push("(자료 없이 안건만으로 회의합니다.)");
   }
   return parts.join("\n").trim();
 }

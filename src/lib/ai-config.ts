@@ -20,6 +20,15 @@ export const HEALTH_CHECK_MAX_OUTPUT_TOKENS = 256;
 /** 회의 토론·최종 지시문 작성에 쓰는 출력 한도 */
 export const DISCUSSION_MAX_OUTPUT_TOKENS = 4096;
 
+/** 짧은 종합(간단 검토)에 쓰는 출력 한도 */
+export const SIMPLE_SUMMARY_MAX_OUTPUT_TOKENS = 1200;
+
+/** 실행 전 토큰 추정: 글자 수를 토큰으로 바꿀 때 나누는 값 */
+export const PREFLIGHT_CHARS_PER_TOKEN = 4;
+
+/** 체크한 참고 파일 본문을 합칠 때 전체 상한 (파일당 100KB와 별도) */
+export const CHECKED_CONTEXT_TOTAL_MAX_BYTES = 200 * 1024;
+
 /** .env.local에 넣어야 하는 비밀 키 이름. 값은 코드에 적지 않습니다. */
 export const AI_ENV_KEYS = {
   gemini: "GEMINI_API_KEY",

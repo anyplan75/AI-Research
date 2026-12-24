@@ -7,6 +7,7 @@
 import { type AiImageAttachment } from "@/lib/ai-discuss";
 import { getProject, getSession, listMessages, type Session } from "@/lib/db";
 import { maskSecrets, readLatestDiff } from "@/lib/git-sync";
+import { requestDiscussStop } from "@/lib/discuss-runner";
 import { runJointReview } from "@/lib/joint-review";
 
 export const dynamic = "force-dynamic";
@@ -69,10 +70,21 @@ export async function POST(
     }
 
     const body = (await request.json()) as {
+      action?: "run" | "retry" | "stop";
       errorLog?: string;
       codeContext?: string;
       screenshots?: unknown;
     };
+
+    if (body.action === "stop") {
+      const stopped = requestDiscussStop(sessionId);
+      return Response.json({
+        stopped,
+        message: stopped
+          ? "검토 호출 중지를 요청했습니다."
+          : "진행 중인 검토 호출이 없습니다.",
+      });
+    }
 
     const errorLog = (body.errorLog ?? "").trim();
     const codeContext = (body.codeContext ?? "").trim();
@@ -97,6 +109,7 @@ export async function POST(
       errorLog,
       codeContext,
       images,
+      mode: body.action === "retry" ? "retry" : "full",
     });
 
     if (review.error) {
