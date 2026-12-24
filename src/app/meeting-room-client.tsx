@@ -14,6 +14,9 @@ type OpinionTab = "gemini" | "chatgpt" | "claude";
 type RightTab = "code" | "runs" | "logs";
 type WorkspaceStep = 1 | 2 | 3 | 4;
 type ProjectModalTab = "github" | "local";
+type PendingDelete =
+  | { kind: "project"; project: Project }
+  | { kind: "session"; session: Session };
 
 type GithubRepoItem = {
   fullName: string;
@@ -190,6 +193,7 @@ export default function MeetingRoomClient({
   const [rightTab, setRightTab] = useState<RightTab>("code");
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [sessionModalOpen, setSessionModalOpen] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
   const [projectModalTab, setProjectModalTab] = useState<ProjectModalTab>("github");
   const [githubRepos, setGithubRepos] = useState<GithubRepoItem[]>([]);
   const [githubReposError, setGithubReposError] = useState<string | null>(null);
@@ -556,52 +560,46 @@ export default function MeetingRoomClient({
     }
   }
 
-  async function handleDeleteProject(project: Project) {
-    if (!window.confirm(`프로젝트 "${project.name}"을 지울까요? 안의 회차도 함께 지워집니다.`)) {
-      return;
-    }
+  async function confirmPendingDelete() {
+    if (!pendingDelete) return;
     setError(null);
+    setBusy(true);
     try {
-      const response = await fetch(`/api/projects/${project.id}`, { method: "DELETE" });
-      const data = (await response.json()) as { error?: string };
-      if (!response.ok) {
-        throw new Error(data.error || "프로젝트를 지우지 못했습니다.");
+      if (pendingDelete.kind === "project") {
+        const project = pendingDelete.project;
+        const response = await fetch(`/api/projects/${project.id}`, { method: "DELETE" });
+        const data = (await response.json()) as { error?: string };
+        if (!response.ok) {
+          throw new Error(data.error || "프로젝트를 지우지 못했습니다.");
+        }
+        await refreshLists();
+        if (selectedProjectId === project.id) {
+          setSelectedProjectId(null);
+          setSelectedSessionId(null);
+          setCurrentSession(null);
+          setMessages([]);
+        }
+      } else {
+        const session = pendingDelete.session;
+        const response = await fetch(`/api/sessions/${session.id}`, { method: "DELETE" });
+        const data = (await response.json()) as { error?: string };
+        if (!response.ok) {
+          throw new Error(data.error || "회의를 지우지 못했습니다.");
+        }
+        await refreshLists();
+        if (selectedSessionId === session.id) {
+          setSelectedSessionId(null);
+          setCurrentSession(null);
+          setMessages([]);
+        }
       }
-      await refreshLists();
-      if (selectedProjectId === project.id) {
-        setSelectedProjectId(null);
-        setSelectedSessionId(null);
-        setCurrentSession(null);
-        setMessages([]);
-      }
+      setPendingDelete(null);
     } catch (caught) {
       setError(
-        caught instanceof Error ? caught.message : "프로젝트를 지우지 못했습니다.",
+        caught instanceof Error ? caught.message : "항목을 지우지 못했습니다.",
       );
-    }
-  }
-
-  async function handleDeleteSession(session: Session) {
-    if (!window.confirm(`${session.round_number}회 "${session.title}"을 지울까요?`)) {
-      return;
-    }
-    setError(null);
-    try {
-      const response = await fetch(`/api/sessions/${session.id}`, { method: "DELETE" });
-      const data = (await response.json()) as { error?: string };
-      if (!response.ok) {
-        throw new Error(data.error || "회의를 지우지 못했습니다.");
-      }
-      await refreshLists();
-      if (selectedSessionId === session.id) {
-        setSelectedSessionId(null);
-        setCurrentSession(null);
-        setMessages([]);
-      }
-    } catch (caught) {
-      setError(
-        caught instanceof Error ? caught.message : "회의를 지우지 못했습니다.",
-      );
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -933,8 +931,12 @@ export default function MeetingRoomClient({
                   <button
                     type="button"
                     aria-label={`${project.name} 삭제`}
-                    onClick={() => void handleDeleteProject(project)}
-                    className="absolute right-2 top-2 rounded-lg px-2 py-1 text-xs text-[#8B949E] opacity-100 hover:bg-red-500/20 hover:text-red-300 lg:opacity-0 lg:group-hover:opacity-100"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setPendingDelete({ kind: "project", project });
+                    }}
+                    className="absolute right-2 top-2 z-10 rounded-lg px-2 py-1 text-xs text-[#8B949E] opacity-100 hover:bg-red-500/20 hover:text-red-300 lg:opacity-0 lg:group-hover:opacity-100"
                   >
                     삭제
                   </button>
@@ -983,8 +985,12 @@ export default function MeetingRoomClient({
                           <button
                             type="button"
                             aria-label={`${session.title} 삭제`}
-                            onClick={() => void handleDeleteSession(session)}
-                            className="absolute right-2 top-2 rounded-lg px-2 py-1 text-xs text-[#8B949E] opacity-100 hover:bg-red-500/20 hover:text-red-300 lg:opacity-0 lg:group-hover:opacity-100"
+                            onClick={(event) => {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              setPendingDelete({ kind: "session", session });
+                            }}
+                            className="absolute right-2 top-2 z-10 rounded-lg px-2 py-1 text-xs text-[#8B949E] opacity-100 hover:bg-red-500/20 hover:text-red-300 lg:opacity-0 lg:group-hover:opacity-100"
                           >
                             삭제
                           </button>
@@ -1719,6 +1725,37 @@ export default function MeetingRoomClient({
             <div className="flex justify-end">
               <button type="button" className={BTN_GHOST} onClick={() => setProjectModalOpen(false)}>
                 닫기
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {pendingDelete ? (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4">
+          <div className={`${CARD} grid w-full max-w-md gap-4 p-5`}>
+            <h2 className="text-lg font-semibold">삭제 확인</h2>
+            <p className="text-sm leading-6 text-[#C9D1D9]">
+              {pendingDelete.kind === "project"
+                ? `프로젝트 "${pendingDelete.project.name}"을 지울까요? 안의 회차도 함께 지워집니다.`
+                : `${pendingDelete.session.round_number}회 "${pendingDelete.session.title}"을 지울까요?`}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                className={BTN_GHOST}
+                disabled={busy}
+                onClick={() => setPendingDelete(null)}
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                className="rounded-xl bg-red-500 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+                disabled={busy}
+                onClick={() => void confirmPendingDelete()}
+              >
+                삭제
               </button>
             </div>
           </div>
