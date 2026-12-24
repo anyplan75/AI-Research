@@ -44,3 +44,11 @@ data/
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Xcode 앱 빌드 결과
+apple/build/
+apple/DerivedData/
+apple/.derivedData/
+*.xcuserstate
+xcuserdata/
+EXE/

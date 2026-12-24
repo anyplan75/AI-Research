@@ -25,6 +25,7 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
 - 모델 이름은 `src/lib/ai-config.ts`에서만 바꾼다.
 - DB 파일은 `./data/meeting-room.db`이다. `data/`, `.env*`, `.mirror-repos/`는 깃허브에 올리지 않는다.
 - 개발·운영 서버는 `0.0.0.0:3456`이다.
+- 아이폰·아이패드·맥 앱은 `apple/MeetingRoom.xcodeproj`이다. 기존 회의실 웹을 감싸고, 서버 주소만 앱에서 바꾼다.
 - 단가는 `src/lib/pricing.ts`에서만 바꾼다. 모델 이름과 맞춘다.
 - Docker 이미지에 `.env.local`과 키를 넣지 않는다. 실행 때 환경으로만 전달한다.
 - DB 백업은 `scripts/backup-db.sh`를 쓴다.
