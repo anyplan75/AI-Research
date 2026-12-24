@@ -195,6 +195,17 @@ const SESSION_COLUMNS =
 const MESSAGE_COLUMNS =
   "id, session_id, stage, role, content, input_tokens, output_tokens, created_at";
 
+/** 미러링이 끝난 뒤 맥미니 안의 로컬 경로를 적어 둡니다. */
+export function updateProjectLocalPath(id: number, localPath: string): Project {
+  const db = getDb();
+  db.prepare(`UPDATE projects SET local_path = ? WHERE id = ?`).run(localPath, id);
+  const updated = getProject(id);
+  if (!updated) {
+    throw new Error("프로젝트 경로를 저장한 뒤 다시 읽지 못했습니다.");
+  }
+  return updated;
+}
+
 /** 프로젝트 하나를 번호로 읽습니다. 없으면 null입니다. */
 export function getProject(id: number): Project | null {
   const db = getDb();

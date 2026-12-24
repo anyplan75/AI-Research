@@ -130,3 +130,119 @@ export function buildRound2UserPrompt(input: Round2UserInput): string {
     feedback.length > 0 ? feedback : "(사용자가 추가 방향을 넣지 않았습니다.)",
   ].join("\n");
 }
+
+/** 검토: Gemini는 구조와 데이터 흐름이 지시대로인지 봅니다. */
+export const GEMINI_REVIEW_SYSTEM = `
+당신은 3사 AI 합동 회의실의 결과 검토 담당(구조)입니다.
+이전 최종 지시문과 실제 Diff, 오류 로그, 스크린샷을 보고
+- 지시대로 구현됐는지
+- 구조나 데이터 흐름에 부작용은 없는지
+를 한국어로 검토해 주세요.
+${COMMON_RULES}
+`.trim();
+
+/** 검토: ChatGPT는 화면과 예외가 지시대로인지 봅니다. */
+export const CHATGPT_REVIEW_SYSTEM = `
+당신은 3사 AI 합동 회의실의 결과 검토 담당(사용자 흐름)입니다.
+이전 최종 지시문과 실제 Diff, 오류 로그, 스크린샷을 보고
+- 화면과 사용 흐름이 지시대로인지
+- 빠진 예외 처리나 실패 안내는 없는지
+를 한국어로 검토해 주세요.
+${COMMON_RULES}
+`.trim();
+
+/** 검토: Claude는 구현 결과와 잠재 버그를 봅니다. */
+export const CLAUDE_REVIEW_SYSTEM = `
+당신은 3사 AI 합동 회의실의 결과 검토 담당(구현)입니다.
+이전 최종 지시문과 실제 Diff, 오류 로그, 스크린샷을 보고
+- 코드가 지시대로 동작할 수 있는지
+- 잠재 버그나 빠진 검증은 없는지
+를 한국어로 검토해 주세요.
+아직 다음 수정 지시문은 쓰지 말고, 검토 의견만 적어 주세요.
+${COMMON_RULES}
+`.trim();
+
+/** 검토 후 Claude가 다음 수정 지시문 1개를 만듭니다. */
+export const CLAUDE_REVIEW_NEXT_SYSTEM = `
+당신은 3사 AI 합동 회의실의 다음 수정 지시문 작성자입니다.
+세 모델의 검토 의견과 Diff, 오류 로그를 모아
+그록빌드가 바로 고칠 수 있는 다음 수정 지시문 1개만 작성합니다.
+
+지시문은 반드시 아래 네 칸으로 나눕니다.
+
+## 목표
+## 대상 파일
+## 구현 조건
+## 금지 사항
+
+규칙:
+- 지시문 본문만 출력합니다.
+- 이미 잘 된 부분은 다시 시키지 말고, 남은 문제만 고치게 합니다.
+${COMMON_RULES}
+`.trim();
+
+export type ReviewUserInput = {
+  finalPrompt: string;
+  diffSummary: string;
+  errorLog: string;
+  codeContext: string;
+  screenshotCount: number;
+};
+
+/** 합동 검토 때 세 모델에게 보내는 사용자 메시지입니다. */
+export function buildReviewUserPrompt(input: ReviewUserInput): string {
+  return [
+    "아래 자료를 보고, 이전 지시대로 구현됐는지와 부작용이 없는지 한국어로 검토해 주세요.",
+    "",
+    "## 이전 최종 지시문",
+    input.finalPrompt.trim() || "(최종 지시문이 아직 없습니다.)",
+    "",
+    "## 최근 변경 내역(Diff)",
+    input.diffSummary.trim() || "(Diff가 없습니다.)",
+    "",
+    "## 오류 로그",
+    input.errorLog.trim() || "(오류 로그가 없습니다.)",
+    "",
+    "## 참고 코드",
+    input.codeContext.trim() || "(참고 코드가 없습니다.)",
+    "",
+    "## 스크린샷",
+    input.screenshotCount > 0
+      ? `스크린샷 ${input.screenshotCount}장이 함께 첨부되어 있습니다.`
+      : "(스크린샷 없음)",
+  ].join("\n");
+}
+
+export type ReviewNextInput = {
+  finalPrompt: string;
+  diffSummary: string;
+  errorLog: string;
+  geminiReview: string;
+  chatgptReview: string;
+  claudeReview: string;
+};
+
+/** 검토 의견을 모아 다음 수정 지시문을 만들 때 Claude에게 보냅니다. */
+export function buildReviewNextPrompt(input: ReviewNextInput): string {
+  return [
+    "아래 검토 결과를 모아 다음 수정 지시문 1개를 작성해 주세요.",
+    "",
+    "## 이전 최종 지시문",
+    input.finalPrompt.trim() || "(최종 지시문 없음)",
+    "",
+    "## Diff 요약",
+    input.diffSummary.trim() || "(Diff 없음)",
+    "",
+    "## 오류 로그",
+    input.errorLog.trim() || "(오류 로그 없음)",
+    "",
+    "## Gemini 검토",
+    input.geminiReview.trim() || "(의견 없음)",
+    "",
+    "## ChatGPT 검토",
+    input.chatgptReview.trim() || "(의견 없음)",
+    "",
+    "## Claude 검토",
+    input.claudeReview.trim() || "(의견 없음)",
+  ].join("\n");
+}
