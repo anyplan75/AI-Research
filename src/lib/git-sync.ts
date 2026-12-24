@@ -42,17 +42,27 @@ export type FileReadResult = {
   content: string | null;
 };
 
+/** GitHub Git HTTPS가 받는 Basic 인증 값을 만듭니다. 토큰 원문은 넣지 않습니다. */
+function makeBasicAuth(token: string): string {
+  return Buffer.from(`x-access-token:${token}`).toString("base64");
+}
+
 /** 오류 문구에서 토큰과 토큰이 들어간 주소를 가립니다. */
 export function maskSecrets(text: string, token?: string | null): string {
   let masked = text;
   if (token && token.length > 0) {
     masked = masked.split(token).join("[숨김]");
+    const basicAuth = makeBasicAuth(token);
+    if (basicAuth.length > 0) {
+      masked = masked.split(basicAuth).join("[숨김]");
+    }
   }
   return masked
     .replace(/https:\/\/[^/\s]+@github\.com/gi, "https://[숨김]@github.com")
     .replace(/ghp_[A-Za-z0-9]+/g, "[숨김]")
     .replace(/github_pat_[A-Za-z0-9_]+/g, "[숨김]")
     .replace(/x-access-token:[^@\s]+/gi, "x-access-token:[숨김]")
+    .replace(/AUTHORIZATION:\s*(?:bearer|basic)\s+\S+/gi, "AUTHORIZATION: [숨김]")
     .slice(0, 400);
 }
 
@@ -139,9 +149,10 @@ function gitEnv(): NodeJS.ProcessEnv {
   };
 }
 
-/** 토큰은 명령 인자 배열로만 넘기고, 원격 주소에는 넣지 않습니다. */
+/** 토큰은 Basic 값으로만 바꾸고, 명령 인자 배열로 넘깁니다. 원격 주소와 셸 문자열에는 넣지 않습니다. */
 function authPrefix(token: string): string[] {
-  return ["-c", `http.extraHeader=AUTHORIZATION: bearer ${token}`];
+  const basicAuth = makeBasicAuth(token);
+  return ["-c", `http.extraHeader=AUTHORIZATION: basic ${basicAuth}`];
 }
 
 async function runGit(
