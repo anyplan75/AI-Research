@@ -135,10 +135,20 @@ const STATUS_LABEL: Record<Session["status"], string> = {
 };
 
 const STEP_LABEL: Record<WorkspaceStep, string> = {
-  1: "안건 입력",
-  2: "3사 의견과 개입",
-  3: "지시문과 그록빌드",
-  4: "결과 검토",
+  1: "문제 확인",
+  2: "1차 분석",
+  3: "교차분석·합의",
+  4: "로컬 반영·검증",
+};
+
+type LocalApplyView = {
+  run: GrokRunInfo | null;
+  session?: Session;
+  canApply: boolean;
+  canRollback: boolean;
+  safetyTag: string | null;
+  report: string | null;
+  missingCommand: boolean;
 };
 
 type GrokRunInfo = {
@@ -195,7 +205,7 @@ function inferStep(session: Session | null, messages: Message[]): WorkspaceStep 
       (item.role === "gemini" || item.role === "chatgpt" || item.role === "claude"),
   );
   if (session.status === "reviewed" || hasReview) return 4;
-  if (session.final_prompt) return 3;
+  if (session.final_prompt) return 4;
   const hasRound1 = messages.some(
     (item) =>
       item.stage === "round1" &&
@@ -244,6 +254,10 @@ export default function MeetingRoomClient({
   const [defaultBranch, setDefaultBranch] = useState("main");
   const [sessionTitle, setSessionTitle] = useState("");
   const [agenda, setAgenda] = useState("");
+  const [keepFeatures, setKeepFeatures] = useState("");
+  const [keepDb, setKeepDb] = useState("");
+  const [keepNas, setKeepNas] = useState("");
+  const [applyView, setApplyView] = useState<LocalApplyView | null>(null);
   const [codeContext, setCodeContext] = useState("");
   const [feedback, setFeedback] = useState("");
   const [tree, setTree] = useState<TreeEntry[]>([]);
@@ -319,7 +333,7 @@ export default function MeetingRoomClient({
   };
   const selectedProject =
     projects.find((item) => item.id === selectedProjectId) ?? null;
-  const canMergeAndSync = grokView?.run?.status === "success";
+  const canLocalApply = Boolean(finalPrompt) && currentSession?.status !== "running";
   const reviewFinished =
     currentSession?.status === "reviewed" ||
     Boolean(reviewOpinions.gemini || reviewOpinions.chatgpt || reviewOpinions.claude.length);
@@ -349,7 +363,7 @@ export default function MeetingRoomClient({
     if (!running) return;
 
     const timer = window.setInterval(() => {
-      void loadGrok(selectedSessionId)
+      void Promise.all([loadGrok(selectedSessionId), loadApply(selectedSessionId)])
         .then(() => loadSession(selectedSessionId))
         .catch(() => {
           // 폴링 실패는 다음 주기에 다시 시도합니다.
@@ -366,21 +380,21 @@ export default function MeetingRoomClient({
       grokView?.run?.status === "running";
     if (running) {
       grokWasRunning.current = true;
-      showWorking("그록빌드 실행 중");
+      showWorking("승인 및 반영 중");
       return;
     }
     if (!grokWasRunning.current) return;
     grokWasRunning.current = false;
-    const status = grokView?.run?.status;
+    const status = applyView?.run?.status || grokView?.run?.status;
     if (status === "success") {
-      showDone("그록빌드 실행을 마쳤습니다.");
+      showDone("로컬 반영과 검증을 마쳤습니다.");
       return;
     }
     if (status === "failed" || status === "halted") {
-      showFailed(grokView?.haltSummary || grokNotice || "그록빌드 실행에 실패했습니다.");
+      showFailed(applyView?.report || grokView?.haltSummary || grokNotice || "로컬 반영에 실패했습니다.");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentSession?.status, grokView?.run?.status, grokView?.haltSummary, grokNotice]);
+  }, [currentSession?.status, grokView?.run?.status, applyView?.run?.status, applyView?.report, grokView?.haltSummary, grokNotice]);
 
   useEffect(() => {
     if (!initialSessions[0]) return;
@@ -490,6 +504,7 @@ export default function MeetingRoomClient({
     setFeedback(savedNote?.content ?? "");
     await loadUsage(data.session.id);
     await loadGrok(data.session.id);
+    await loadApply(data.session.id);
   }
 
   async function loadGrok(sessionId: number) {
@@ -508,6 +523,41 @@ export default function MeetingRoomClient({
     if (data.session) {
       setCurrentSession(data.session);
     }
+  }
+
+  async function loadApply(sessionId: number) {
+    const response = await fetch(`/api/sessions/${sessionId}/apply-local`);
+    const data = (await response.json()) as LocalApplyView & { error?: string };
+    if (!response.ok) {
+      throw new Error(data.error || "반영 상태를 읽지 못했습니다.");
+    }
+    setApplyView({
+      run: data.run,
+      canApply: data.canApply,
+      canRollback: data.canRollback,
+      safetyTag: data.safetyTag,
+      report: data.report,
+      missingCommand: data.missingCommand,
+    });
+    if (data.session) {
+      setCurrentSession(data.session);
+    }
+  }
+
+  function buildProblemAgenda(): string {
+    return [
+      "## 오류·요구사항",
+      agenda.trim() || "(적지 않음)",
+      "",
+      "## 깨지면 안 되는 기능",
+      keepFeatures.trim() || "(따로 적지 않음)",
+      "",
+      "## DB 기준",
+      keepDb.trim() || "기존 DB 데이터는 삭제하거나 덮어쓰지 않습니다.",
+      "",
+      "## NAS 연동 기준",
+      keepNas.trim() || "기존 NAS 파일은 삭제하거나 덮어쓰지 않습니다.",
+    ].join("\n");
   }
 
   async function handleRunGrok() {
@@ -554,44 +604,77 @@ export default function MeetingRoomClient({
     }
   }
 
-  async function handleMergeAndSync() {
+  async function handleLocalApply() {
     if (!selectedSessionId) {
       setError("먼저 왼쪽에서 회의를 만들거나 골라 주세요.");
       return;
     }
-    if (grokView?.run?.status !== "success") {
-      setMergeNotice("성공한 실행이 있을 때만 승인하고 반영할 수 있습니다.");
+    if (!finalPrompt) {
+      setMergeNotice("최종 지시문이 있을 때만 승인하고 반영할 수 있습니다.");
       return;
     }
     setError(null);
     setMergeNotice(null);
     setBusy(true);
-    showWorking("승인 및 자동 반영 중");
+    showWorking("승인 및 반영 중");
     try {
       const response = await fetch(
-        `/api/sessions/${selectedSessionId}/merge-and-sync`,
+        `/api/sessions/${selectedSessionId}/apply-local`,
         { method: "POST" },
       );
-      const data = (await response.json()) as {
-        error?: string;
-        messages?: string[];
-        merged?: boolean;
-      };
-      const text =
-        (data.messages && data.messages.length > 0
-          ? data.messages.join(" ")
-          : data.error) || "승인과 자동 반영을 진행하지 못했습니다.";
-      setMergeNotice(text);
+      const data = (await response.json()) as LocalApplyView & { error?: string };
       if (!response.ok) {
-        throw new Error(data.error || text);
+        throw new Error(data.error || "승인과 반영을 시작하지 못했습니다.");
       }
-      showDone("승인 및 자동 반영을 마쳤습니다.");
-      showToast(data.merged ? "승인 결과를 확인하세요." : "반영 결과를 확인하세요.");
+      setApplyView({
+        run: data.run,
+        canApply: data.canApply,
+        canRollback: data.canRollback,
+        safetyTag: data.safetyTag,
+        report: data.report,
+        missingCommand: data.missingCommand,
+      });
+      await refreshLists();
+      await loadSession(selectedSessionId);
     } catch (caught) {
       const message =
         caught instanceof Error
           ? caught.message
-          : "승인과 자동 반영을 진행하지 못했습니다.";
+          : "승인과 반영을 진행하지 못했습니다.";
+      setError(message);
+      setMergeNotice(message);
+      showFailed(message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRollbackLocal() {
+    if (!selectedSessionId) {
+      setError("먼저 왼쪽에서 회의를 만들거나 골라 주세요.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    showWorking("직전 상태로 되돌리는 중");
+    try {
+      const response = await fetch(
+        `/api/sessions/${selectedSessionId}/rollback-local`,
+        { method: "POST" },
+      );
+      const data = (await response.json()) as { error?: string; message?: string };
+      if (!response.ok) {
+        throw new Error(data.error || "직전 상태로 되돌리지 못했습니다.");
+      }
+      setMergeNotice(data.message || "직전 상태로 되돌렸습니다.");
+      showDone(data.message || "직전 상태로 되돌렸습니다.");
+      await loadApply(selectedSessionId);
+      await loadSession(selectedSessionId);
+    } catch (caught) {
+      const message =
+        caught instanceof Error
+          ? caught.message
+          : "직전 상태로 되돌리지 못했습니다.";
       setError(message);
       showFailed(message);
     } finally {
@@ -622,7 +705,7 @@ export default function MeetingRoomClient({
       setWorkDirNotice(
         data.project.work_dir
           ? "작업 폴더를 저장했습니다."
-          : "작업 폴더를 비웠습니다. 병합 뒤 로컬 반영은 건너뜁니다.",
+          : "작업 폴더를 비웠습니다. 로컬 반영은 건너뜁니다.",
       );
     } catch (caught) {
       const message =
@@ -816,21 +899,21 @@ export default function MeetingRoomClient({
     }
   }
 
-  async function runCrossDiscuss() {
+  async function runCrossDiscuss(extra = false) {
     if (!selectedSessionId) {
       setError("먼저 왼쪽에서 회의를 만들거나 골라 주세요.");
       return;
     }
     setError(null);
     setBusy(true);
-    showWorking("교차 토론 중");
+    showWorking("교차분석 중");
     try {
       const response = await fetch(
         `/api/sessions/${selectedSessionId}/cross-discuss`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ feedback }),
+          body: JSON.stringify({ feedback, extra }),
         },
       );
       const data = (await response.json()) as SessionDetail & {
@@ -852,12 +935,27 @@ export default function MeetingRoomClient({
             .join(" / ") || data.error;
         throw new Error(detail || "교차 토론을 진행하지 못했습니다.");
       }
-      setWorkspaceStep(2);
+      setWorkspaceStep(3);
       if (data.error) {
         setError(data.error);
         showFailed(data.error);
       } else {
-        showDone("교차 토론을 마쳤습니다.");
+        showWorking("최종 지시문 작성 중");
+        const finalized = await fetch(`/api/sessions/${selectedSessionId}/finalize`, {
+          method: "POST",
+        });
+        const finalizedData = (await finalized.json()) as SessionDetail & {
+          error?: string;
+        };
+        if (finalizedData.session) {
+          setCurrentSession(finalizedData.session);
+          setMessages(finalizedData.messages ?? []);
+        }
+        if (!finalized.ok) {
+          throw new Error(finalizedData.error || "최종 지시문을 만들지 못했습니다.");
+        }
+        setWorkspaceStep(4);
+        showDone("교차분석과 합의를 마쳤습니다.");
       }
     } catch (caught) {
       const message =
@@ -924,11 +1022,15 @@ export default function MeetingRoomClient({
       setError("먼저 왼쪽에서 회의를 만들거나 골라 주세요.");
       return;
     }
+    if (action === "round1" && !agenda.trim()) {
+      setError("오류나 요구사항을 적어 주세요.");
+      return;
+    }
     setError(null);
     setBusy(true);
     showWorking(
       action === "round1"
-        ? "1차 의견 작성 중"
+        ? "1차 분석 중"
         : action === "user_feedback"
           ? "중간 개입 저장 중"
           : "최종 지시문 작성 중",
@@ -939,7 +1041,7 @@ export default function MeetingRoomClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action,
-          agenda,
+          agenda: action === "round1" ? buildProblemAgenda() : agenda,
           codeContext,
           feedback,
         }),
@@ -966,13 +1068,13 @@ export default function MeetingRoomClient({
       }
 
       if (action === "round1") setWorkspaceStep(2);
-      if (action === "round2") setWorkspaceStep(3);
+      if (action === "round2") setWorkspaceStep(4);
 
       if (data.error) {
         setError(data.error);
         showFailed(data.error);
       } else if (action === "round1") {
-        showDone("1차 의견 작성을 마쳤습니다.");
+        showDone("1차 분석을 마쳤습니다.");
       } else if (action === "user_feedback") {
         showDone("중간 개입을 저장했습니다.");
       } else {
@@ -1537,17 +1639,53 @@ export default function MeetingRoomClient({
 
       {workspaceStep === 1 ? (
         <div className={`${CARD} grid gap-4 p-5`}>
-          <h3 className="text-lg font-semibold">안건 입력</h3>
+          <h3 className="text-lg font-semibold">1. 문제 확인</h3>
+          <p className="text-sm text-[#8B949E]">
+            먼저 고칠 문제와, 깨지면 안 되는 기준을 정리합니다. 그다음 세 모델이 따로 1차 분석을 합니다.
+          </p>
           <span className="w-fit rounded-full border border-emerald-500/40 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-300">
             자동 포함됨: 프로젝트 구조 + README/설정 파일
           </span>
-          <textarea
-            value={agenda}
-            onChange={(event) => setAgenda(event.target.value)}
-            rows={10}
-            className={`${INPUT} min-h-48`}
-            placeholder="이번에 논의할 목표와 조건을 적어 주세요."
-          />
+          <label className="grid gap-2 text-sm">
+            오류·요구사항
+            <textarea
+              value={agenda}
+              onChange={(event) => setAgenda(event.target.value)}
+              rows={8}
+              className={`${INPUT} min-h-40`}
+              placeholder="어떤 오류가 났는지, 무엇을 고치고 싶은지 적어 주세요."
+            />
+          </label>
+          <label className="grid gap-2 text-sm">
+            깨지면 안 되는 기능
+            <textarea
+              value={keepFeatures}
+              onChange={(event) => setKeepFeatures(event.target.value)}
+              rows={3}
+              className={INPUT}
+              placeholder="예: 기존 로그인, 목록 보기, 저장 기능은 그대로 둡니다."
+            />
+          </label>
+          <label className="grid gap-2 text-sm">
+            DB 기준
+            <textarea
+              value={keepDb}
+              onChange={(event) => setKeepDb(event.target.value)}
+              rows={3}
+              className={INPUT}
+              placeholder="예: 기존 회원·작업 기록은 지우지 않습니다."
+            />
+          </label>
+          <label className="grid gap-2 text-sm">
+            NAS 연동 기준
+            <textarea
+              value={keepNas}
+              onChange={(event) => setKeepNas(event.target.value)}
+              rows={3}
+              className={INPUT}
+              placeholder="예: NAS에 있는 영상과 결과 파일은 삭제하거나 덮어쓰지 않습니다."
+            />
+          </label>
           <div className="flex flex-wrap gap-2">
             {selectedPaths.length === 0 ? (
               <span className="text-sm text-[#8B949E]">선택한 참고 파일이 없습니다.</span>
@@ -1568,7 +1706,7 @@ export default function MeetingRoomClient({
             onClick={() => void runDiscuss("round1")}
             className={BTN_PRIMARY}
           >
-            {busy ? "1차 의견 작성 중" : "1차 회의 시작"}
+            {busy ? "1차 분석 중" : "1차 분석 시작"}
           </button>
         </div>
       ) : null}
@@ -1624,12 +1762,36 @@ export default function MeetingRoomClient({
             <button
               type="button"
               disabled={busy || !selectedSessionId}
-              onClick={() => void runCrossDiscuss()}
+              onClick={() => setWorkspaceStep(3)}
               className={BTN_PRIMARY}
             >
-              {busy ? "교차 토론 중" : "서로 의견 읽고 교차 토론 시작"}
+              3. 교차분석·합의로 가기
             </button>
-          ) : null}
+          ) : (
+            <p className="text-sm text-[#8B949E]">아직 1차 분석이 없습니다. 1단계에서 시작해 주세요.</p>
+          )}
+        </div>
+      ) : null}
+
+      {workspaceStep === 3 ? (
+        <div className="grid gap-4">
+          <div className={`${CARD} grid gap-3 p-5`}>
+            <h3 className="text-lg font-semibold">3. 교차분석·합의</h3>
+            <p className="text-sm text-[#8B949E]">
+              기본은 1회입니다. 서로의 1차 분석을 읽고 허점과 빠진 예외를 고친 뒤, 공동 결론과 최종 실행 지시문을 만듭니다.
+              중간 의견을 넣거나 [추가 토론]을 눌렀을 때만 1회 더 합니다.
+            </p>
+            {hasRound1Opinions && crossRounds.length === 0 ? (
+              <button
+                type="button"
+                disabled={busy || !selectedSessionId}
+                onClick={() => void runCrossDiscuss(false)}
+                className={BTN_PRIMARY}
+              >
+                {busy ? "교차분석 중" : "교차분석·합의 시작"}
+              </button>
+            ) : null}
+          </div>
           {crossRounds.map((round) => (
             <div key={`cross-${round.roundNumber}`} className="grid gap-3">
               <h3 className="text-sm font-semibold text-emerald-300">
@@ -1683,18 +1845,10 @@ export default function MeetingRoomClient({
                           <button
                             type="button"
                             disabled={busy || !selectedSessionId}
-                            onClick={() => void runCrossDiscuss()}
+                            onClick={() => void runCrossDiscuss(true)}
                             className={BTN_PRIMARY}
                           >
-                            {busy ? "교차 토론 중" : "추가 토론 계속"}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy || !selectedSessionId}
-                            onClick={() => void runFinalize()}
-                            className={BTN_BLUE}
-                          >
-                            {busy ? "최종 지시문 작성 중" : "합의안으로 최종 지시문 생성"}
+                            {busy ? "교차분석 중" : "추가 토론"}
                           </button>
                         </div>
                       </div>
@@ -1735,200 +1889,100 @@ export default function MeetingRoomClient({
               >
                 중간 개입
               </button>
-              {crossRounds.length > 0 ? (
+              {crossRounds.length === 1 ? (
                 <button
                   type="button"
                   disabled={busy || !selectedSessionId}
-                  onClick={() => void runCrossDiscuss()}
+                  onClick={() => void runCrossDiscuss(true)}
                   className={BTN_PRIMARY}
                 >
-                  {busy ? "교차 토론 중" : "추가 토론 계속"}
+                  {busy ? "교차분석 중" : "추가 토론"}
                 </button>
               ) : null}
-              <button
-                type="button"
-                disabled={busy || !selectedSessionId}
-                onClick={() => void runFinalize()}
-                className={BTN_BLUE}
-              >
-                {busy
-                  ? "최종 지시문 작성 중"
-                  : crossRounds.length > 0
-                    ? "합의안으로 최종 지시문 생성"
-                    : "최종 지시문 생성"}
-              </button>
+              {finalPrompt ? (
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceStep(4)}
+                  className={BTN_BLUE}
+                >
+                  4. 로컬 반영·검증으로 가기
+                </button>
+              ) : null}
             </div>
           </div>
-        </div>
-      ) : null}
-
-      {workspaceStep === 3 ? (
-        <div className={`${CARD} grid gap-4 p-5`}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-lg font-semibold">최종 지시문</h3>
-            <button
-              type="button"
-              disabled={!finalPrompt}
-              onClick={() => void handleCopyPrompt()}
-              className={BTN_GHOST}
-            >
-              원클릭 복사
-            </button>
-          </div>
-          {finalPrompt ? (
-            <pre className="overflow-auto whitespace-pre-wrap rounded-xl border border-[#2A313C] bg-[#0F1117] p-4 font-mono text-sm leading-6 text-[#C9D1D9]">
-              {finalPrompt}
-            </pre>
-          ) : round2Message ? (
-            <p className="whitespace-pre-wrap text-sm text-red-300">{round2Message.content}</p>
-          ) : (
-            <p className="text-sm text-[#8B949E]">아직 최종 지시문이 없습니다.</p>
-          )}
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={!finalPrompt || grokStarting || currentSession?.status === "running"}
-              onClick={() => void handleRunGrok()}
-              className={BTN_PRIMARY}
-            >
-              {grokStarting || currentSession?.status === "running" ? "그록빌드 실행 중" : "그록빌드 실행"}
-            </button>
-            {canRetryNow && (grokView?.run?.status === "failed" || grokView?.run?.status === "halted" || reviewFinished) ? (
-              <button
-                type="button"
-                disabled={grokStarting || currentSession?.status === "running"}
-                onClick={() => void handleRunGrok()}
-                className="rounded-xl bg-amber-500 px-4 py-2 text-sm font-medium text-[#0F1117] disabled:opacity-50"
-              >
-                {grokStarting || currentSession?.status === "running" ? "그록빌드 실행 중" : "재수정 실행"}
-              </button>
-            ) : null}
-            {grokView?.prUrl ? (
-              <a
-                href={grokView.prUrl}
-                target="_blank"
-                rel="noreferrer"
-                className={BTN_BLUE}
-              >
-                GitHub PR 확인
-              </a>
-            ) : null}
-            <button
-              type="button"
-              disabled={busy || !canMergeAndSync}
-              onClick={() => void handleMergeAndSync()}
-              className={BTN_PRIMARY}
-            >
-              {busy ? "승인 및 자동 반영 중" : "승인 및 자동 반영"}
-            </button>
-          </div>
-          {mergeNotice ? (
-            <p className="whitespace-pre-wrap text-sm text-[#C9D1D9]">{mergeNotice}</p>
-          ) : null}
-          {grokNotice ? (
-            <p className="text-sm text-red-300">{grokNotice}</p>
-          ) : grokView?.missingCommand ? (
-            <p className="text-sm text-[#8B949E]">
-              실행할 agent를 찾지 못했습니다. /Users/anyplan/.local/bin/agent 경로를 확인해 주세요.
-            </p>
-          ) : null}
         </div>
       ) : null}
 
       {workspaceStep === 4 ? (
         <div className="grid gap-4">
-          <article className={`${CARD} p-5`}>
+          <div className={`${CARD} grid gap-4 p-5`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-lg font-semibold">Diff 요약</h3>
+              <h3 className="text-lg font-semibold">4. 로컬 반영·검증</h3>
               <button
                 type="button"
-                disabled={busy || !selectedProjectId}
-                onClick={() => void handleLoadDiff()}
+                disabled={!finalPrompt}
+                onClick={() => void handleCopyPrompt()}
                 className={BTN_GHOST}
               >
-                최근 변경 내역 불러오기
+                원클릭 복사
               </button>
             </div>
-            <pre className="mt-3 max-h-56 overflow-auto whitespace-pre-wrap rounded-xl bg-[#0F1117] p-3 text-xs leading-5 text-[#C9D1D9]">
-              {reviewDiff}
-            </pre>
-          </article>
-
-          <div className="grid gap-3">
-            {reviewOpinions.gemini || reviewOpinions.chatgpt || reviewOpinions.claude.length > 0 ? (
-              <>
-                {(["gemini", "chatgpt"] as const).map((provider) => {
-                  const opinion = reviewOpinions[provider];
-                  return opinion ? (
-                    <article key={provider} className={`${CARD} p-4`}>
-                      <h3 className="text-sm font-semibold">{PROVIDER_LABEL[provider]} 검토</h3>
-                      <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-[#C9D1D9]">
-                        {opinion.content}
-                      </p>
-                    </article>
-                  ) : null;
-                })}
-                {reviewOpinions.claude.map((opinion) => (
-                  <article key={opinion.id} className={`${CARD} p-4`}>
-                    <h3 className="text-sm font-semibold">Claude 검토</h3>
-                    <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-[#C9D1D9]">
-                      {opinion.content}
-                    </p>
-                  </article>
-                ))}
-              </>
+            <p className="text-sm text-[#8B949E]">
+              [승인 및 반영]을 누르면 프로젝트 작업 폴더에 최종 지시문을 직접 적용합니다.
+              미저장 파일이 있으면 덮어쓰지 않고 멈춥니다.
+            </p>
+            {finalPrompt ? (
+              <pre className="overflow-auto whitespace-pre-wrap rounded-xl border border-[#2A313C] bg-[#0F1117] p-4 font-mono text-sm leading-6 text-[#C9D1D9]">
+                {finalPrompt}
+              </pre>
+            ) : round2Message ? (
+              <p className="whitespace-pre-wrap text-sm text-red-300">{round2Message.content}</p>
             ) : (
-              <article className={`${CARD} p-5`}>
-                <p className="text-sm text-[#8B949E]">
-                  아직 검토 결과가 없습니다. 오른쪽 오류·비용 탭에서 합동 검토를 시작할 수 있습니다.
-                </p>
-                <button
-                  type="button"
-                  disabled={busy || !selectedSessionId}
-                  onClick={() => void handleReview()}
-                  className={`mt-3 ${BTN_BLUE}`}
-                >
-                  {busy ? "합동 검토 중" : "결과 합동 검토 시작"}
-                </button>
-              </article>
+              <p className="text-sm text-[#8B949E]">아직 최종 지시문이 없습니다. 3단계에서 교차분석·합의를 먼저 해 주세요.</p>
             )}
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            {canRetryNow ? (
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                disabled={grokStarting || currentSession?.status === "running"}
-                onClick={() => void handleRunGrok()}
-                className="rounded-xl bg-amber-500 px-4 py-2 text-sm font-medium text-[#0F1117] disabled:opacity-50"
+                disabled={busy || !canLocalApply || currentSession?.status === "running"}
+                onClick={() => void handleLocalApply()}
+                className={BTN_PRIMARY}
               >
-                {grokStarting || currentSession?.status === "running" ? "그록빌드 실행 중" : "재수정 실행"}
+                {busy || currentSession?.status === "running" ? "승인 및 반영 중" : "승인 및 반영"}
               </button>
-            ) : null}
-            {grokView?.prUrl ? (
-              <a
-                href={grokView.prUrl}
-                target="_blank"
-                rel="noreferrer"
-                className={BTN_BLUE}
+              <button
+                type="button"
+                disabled={busy || !applyView?.canRollback || currentSession?.status === "running"}
+                onClick={() => void handleRollbackLocal()}
+                className={BTN_GHOST}
               >
-                GitHub PR 확인
-              </a>
+                {busy ? "직전 상태로 되돌리는 중" : "직전 상태로 되돌리기"}
+              </button>
+            </div>
+            {applyView?.safetyTag ? (
+              <p className="text-xs text-[#8B949E]">직전 안전 지점: {applyView.safetyTag}</p>
             ) : null}
-            <button
-              type="button"
-              disabled={busy || !canMergeAndSync}
-              onClick={() => void handleMergeAndSync()}
-              className={BTN_PRIMARY}
-            >
-              {busy ? "승인 및 자동 반영 중" : "승인 및 자동 반영"}
-            </button>
+            {mergeNotice ? (
+              <p className="whitespace-pre-wrap text-sm text-[#C9D1D9]">{mergeNotice}</p>
+            ) : null}
+            {applyView?.report ? (
+              <pre className="overflow-auto whitespace-pre-wrap rounded-xl bg-[#0F1117] p-3 text-xs leading-5 text-[#C9D1D9]">
+                {applyView.report}
+              </pre>
+            ) : null}
+            {applyView?.run?.diff_summary ? (
+              <pre className="max-h-56 overflow-auto whitespace-pre-wrap rounded-xl bg-[#0F1117] p-3 text-xs leading-5 text-[#C9D1D9]">
+                {applyView.run.diff_summary}
+              </pre>
+            ) : null}
+            {applyView?.missingCommand ? (
+              <p className="text-sm text-[#8B949E]">
+                실행할 agent를 찾지 못했습니다. /Users/anyplan/.local/bin/agent 경로를 확인해 주세요.
+              </p>
+            ) : null}
           </div>
-          {mergeNotice ? (
-            <p className="whitespace-pre-wrap text-sm text-[#C9D1D9]">{mergeNotice}</p>
-          ) : null}
         </div>
       ) : null}
+
     </section>
   );
 
@@ -2049,44 +2103,39 @@ export default function MeetingRoomClient({
 
         {rightTab === "runs" ? (
           <div className="grid gap-3 text-sm">
-            {grokView?.run ? (
+            {applyView?.run ? (
               <>
-                <p>작업 브랜치: {grokView.run.branch_name || "-"}</p>
-                <p>상태: {grokView.run.status}</p>
-                {grokView.prUrl ? (
-                  <a
-                    href={grokView.prUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-emerald-300 underline"
-                  >
-                    GitHub PR 확인
-                  </a>
-                ) : null}
+                <p>반영 방식: 작업 폴더에 직접 적용</p>
+                <p>상태: {applyView.run.status}</p>
                 <button
                   type="button"
-                  disabled={busy || !canMergeAndSync}
-                  onClick={() => void handleMergeAndSync()}
+                  disabled={busy || !canLocalApply}
+                  onClick={() => void handleLocalApply()}
                   className={BTN_PRIMARY}
                 >
-                  {busy ? "승인 및 자동 반영 중" : "승인 및 자동 반영"}
+                  {busy ? "승인 및 반영 중" : "승인 및 반영"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || !applyView.canRollback}
+                  onClick={() => void handleRollbackLocal()}
+                  className={BTN_GHOST}
+                >
+                  직전 상태로 되돌리기
                 </button>
                 {mergeNotice ? (
                   <p className="whitespace-pre-wrap text-xs text-[#C9D1D9]">{mergeNotice}</p>
                 ) : null}
                 <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-xl bg-[#0F1117] p-3 text-xs">
-                  {grokView.run.stdout_log || "(표준 출력이 아직 없습니다.)"}
+                  {applyView.run.stdout_log || "(표준 출력이 아직 없습니다.)"}
                 </pre>
                 <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-xl bg-[#0F1117] p-3 text-xs">
-                  {grokView.run.stderr_log || "(오류 출력이 아직 없습니다.)"}
+                  {applyView.run.stderr_log || "(오류 출력이 아직 없습니다.)"}
                 </pre>
-                {grokView.haltSummary ? (
-                  <p className="text-red-300">{grokView.haltSummary}</p>
-                ) : null}
               </>
             ) : (
               <p className="text-sm text-[#8B949E]">
-                그록빌드를 실행하면 로그와 작업 브랜치가 여기에 보입니다.
+                [승인 및 반영]을 누르면 작업 폴더 적용 기록이 여기에 보입니다.
               </p>
             )}
           </div>

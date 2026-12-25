@@ -81,6 +81,7 @@ export async function POST(
 
     const body = (await request.json().catch(() => ({}))) as {
       feedback?: string;
+      extra?: boolean;
     };
     if (body.feedback?.trim()) {
       createMessage({
@@ -92,6 +93,38 @@ export async function POST(
     }
 
     const messages = listMessages(session.id);
+    const previousCount = groupCrossDiscussRounds(messages).filter(
+      (round) => round.gemini && round.chatgpt && round.claude,
+    ).length;
+    if (previousCount >= 2) {
+      return Response.json(
+        {
+          error:
+            "교차분석은 기본 1회, 추가 1회까지만 합니다. 비용과 호출 한도를 지키기 위해서입니다.",
+        },
+        { status: 400 },
+      );
+    }
+    if (previousCount >= 1) {
+      const lastCross = [...messages]
+        .reverse()
+        .find((item) => item.stage === "cross_discuss");
+      const newFeedback = messages.some(
+        (item) =>
+          item.stage === "user_feedback" &&
+          item.role === "user" &&
+          (!lastCross || item.id > lastCross.id),
+      );
+      if (!body.extra && !newFeedback) {
+        return Response.json(
+          {
+            error:
+              "추가 토론은 중간 의견을 넣거나 [추가 토론]을 눌렀을 때만 1회 더 합니다.",
+          },
+          { status: 400 },
+        );
+      }
+    }
     const agenda = findLatestMessage(messages, "round1", "user")?.content ?? "";
     const codeContext =
       findLatestMessage(messages, "round1", "system")?.content ?? "";
