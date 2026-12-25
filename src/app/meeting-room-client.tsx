@@ -18,6 +18,7 @@ type ProjectModalTab = "github" | "local";
 type PendingDelete =
   | { kind: "project"; project: Project }
   | { kind: "session"; session: Session };
+type WorkStatusKind = "working" | "done" | "failed";
 
 type GithubRepoItem = {
   fullName: string;
@@ -270,8 +271,15 @@ export default function MeetingRoomClient({
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
+  const [grokStarting, setGrokStarting] = useState(false);
   const [health, setHealth] = useState<AiHealthReport | null>(null);
+  const [workStatus, setWorkStatus] = useState<{
+    kind: WorkStatusKind;
+    text: string;
+  } | null>(null);
   const loadSeq = useRef(0);
+  const workStatusTimer = useRef<number | null>(null);
+  const grokWasRunning = useRef(false);
 
   const filteredGithubRepos = useMemo(() => {
     const query = repoQuery.trim().toLowerCase();
@@ -352,6 +360,29 @@ export default function MeetingRoomClient({
   }, [selectedSessionId, currentSession?.status, grokView?.run?.status]);
 
   useEffect(() => {
+    const running =
+      currentSession?.status === "running" ||
+      grokView?.run?.status === "queued" ||
+      grokView?.run?.status === "running";
+    if (running) {
+      grokWasRunning.current = true;
+      showWorking("그록빌드 실행 중");
+      return;
+    }
+    if (!grokWasRunning.current) return;
+    grokWasRunning.current = false;
+    const status = grokView?.run?.status;
+    if (status === "success") {
+      showDone("그록빌드 실행을 마쳤습니다.");
+      return;
+    }
+    if (status === "failed" || status === "halted") {
+      showFailed(grokView?.haltSummary || grokNotice || "그록빌드 실행에 실패했습니다.");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentSession?.status, grokView?.run?.status, grokView?.haltSummary, grokNotice]);
+
+  useEffect(() => {
     if (!initialSessions[0]) return;
     void loadSession(initialSessions[0].id).catch((caught: unknown) => {
       setError(
@@ -364,6 +395,32 @@ export default function MeetingRoomClient({
   function showToast(text: string) {
     setToast(text);
     window.setTimeout(() => setToast(null), 2200);
+  }
+
+  function clearWorkStatusTimer() {
+    if (workStatusTimer.current !== null) {
+      window.clearTimeout(workStatusTimer.current);
+      workStatusTimer.current = null;
+    }
+  }
+
+  function showWorking(text: string) {
+    clearWorkStatusTimer();
+    setWorkStatus({ kind: "working", text });
+  }
+
+  function showDone(text: string) {
+    clearWorkStatusTimer();
+    setWorkStatus({ kind: "done", text });
+    workStatusTimer.current = window.setTimeout(() => {
+      setWorkStatus(null);
+      workStatusTimer.current = null;
+    }, 2800);
+  }
+
+  function showFailed(text: string) {
+    clearWorkStatusTimer();
+    setWorkStatus({ kind: "failed", text });
   }
 
   async function loadUsage(sessionId: number | null) {
@@ -461,6 +518,8 @@ export default function MeetingRoomClient({
     setError(null);
     setGrokNotice(null);
     setMergeNotice(null);
+    setGrokStarting(true);
+    showWorking("그록빌드 실행 중");
     try {
       const response = await fetch(`/api/sessions/${selectedSessionId}/run-grok`, {
         method: "POST",
@@ -472,6 +531,7 @@ export default function MeetingRoomClient({
       if (!response.ok) {
         const message = data.error || "그록빌드를 시작하지 못했습니다.";
         setGrokNotice(message);
+        showFailed(message);
         throw new Error(message);
       }
       setGrokView({
@@ -485,9 +545,12 @@ export default function MeetingRoomClient({
       await refreshLists();
       await loadSession(selectedSessionId);
     } catch (caught) {
-      setError(
-        caught instanceof Error ? caught.message : "그록빌드를 시작하지 못했습니다.",
-      );
+      const message =
+        caught instanceof Error ? caught.message : "그록빌드를 시작하지 못했습니다.";
+      setError(message);
+      showFailed(message);
+    } finally {
+      setGrokStarting(false);
     }
   }
 
@@ -503,6 +566,7 @@ export default function MeetingRoomClient({
     setError(null);
     setMergeNotice(null);
     setBusy(true);
+    showWorking("승인 및 자동 반영 중");
     try {
       const response = await fetch(
         `/api/sessions/${selectedSessionId}/merge-and-sync`,
@@ -521,13 +585,15 @@ export default function MeetingRoomClient({
       if (!response.ok) {
         throw new Error(data.error || text);
       }
+      showDone("승인 및 자동 반영을 마쳤습니다.");
       showToast(data.merged ? "승인 결과를 확인하세요." : "반영 결과를 확인하세요.");
     } catch (caught) {
-      setError(
+      const message =
         caught instanceof Error
           ? caught.message
-          : "승인과 자동 반영을 진행하지 못했습니다.",
-      );
+          : "승인과 자동 반영을 진행하지 못했습니다.";
+      setError(message);
+      showFailed(message);
     } finally {
       setBusy(false);
     }
@@ -757,6 +823,7 @@ export default function MeetingRoomClient({
     }
     setError(null);
     setBusy(true);
+    showWorking("교차 토론 중");
     try {
       const response = await fetch(
         `/api/sessions/${selectedSessionId}/cross-discuss`,
@@ -786,13 +853,19 @@ export default function MeetingRoomClient({
         throw new Error(detail || "교차 토론을 진행하지 못했습니다.");
       }
       setWorkspaceStep(2);
-      if (data.error) setError(data.error);
+      if (data.error) {
+        setError(data.error);
+        showFailed(data.error);
+      } else {
+        showDone("교차 토론을 마쳤습니다.");
+      }
     } catch (caught) {
-      setError(
+      const message =
         caught instanceof Error
           ? caught.message
-          : "교차 토론을 진행하지 못했습니다.",
-      );
+          : "교차 토론을 진행하지 못했습니다.";
+      setError(message);
+      showFailed(message);
     } finally {
       setBusy(false);
     }
@@ -805,6 +878,7 @@ export default function MeetingRoomClient({
     }
     setError(null);
     setBusy(true);
+    showWorking("최종 지시문 작성 중");
     try {
       if (feedback.trim()) {
         const saved = await fetch(`/api/sessions/${selectedSessionId}/discuss`, {
@@ -832,12 +906,14 @@ export default function MeetingRoomClient({
         throw new Error(data.error || "최종 지시문을 만들지 못했습니다.");
       }
       setWorkspaceStep(3);
+      showDone("최종 지시문 작성을 마쳤습니다.");
     } catch (caught) {
-      setError(
+      const message =
         caught instanceof Error
           ? caught.message
-          : "최종 지시문을 만들지 못했습니다.",
-      );
+          : "최종 지시문을 만들지 못했습니다.";
+      setError(message);
+      showFailed(message);
     } finally {
       setBusy(false);
     }
@@ -850,6 +926,13 @@ export default function MeetingRoomClient({
     }
     setError(null);
     setBusy(true);
+    showWorking(
+      action === "round1"
+        ? "1차 의견 작성 중"
+        : action === "user_feedback"
+          ? "중간 개입 저장 중"
+          : "최종 지시문 작성 중",
+    );
     try {
       const response = await fetch(`/api/sessions/${selectedSessionId}/discuss`, {
         method: "POST",
@@ -887,11 +970,19 @@ export default function MeetingRoomClient({
 
       if (data.error) {
         setError(data.error);
+        showFailed(data.error);
+      } else if (action === "round1") {
+        showDone("1차 의견 작성을 마쳤습니다.");
+      } else if (action === "user_feedback") {
+        showDone("중간 개입을 저장했습니다.");
+      } else {
+        showDone("최종 지시문 작성을 마쳤습니다.");
       }
     } catch (caught) {
-      setError(
-        caught instanceof Error ? caught.message : "회의를 진행하지 못했습니다.",
-      );
+      const message =
+        caught instanceof Error ? caught.message : "회의를 진행하지 못했습니다.";
+      setError(message);
+      showFailed(message);
     } finally {
       setBusy(false);
     }
@@ -965,6 +1056,7 @@ export default function MeetingRoomClient({
     }
     setError(null);
     setBusy(true);
+    showWorking("코드 불러오는 중");
     try {
       const response = await fetch(`/api/projects/${selectedProjectId}/sync`, {
         method: "POST",
@@ -1001,6 +1093,10 @@ export default function MeetingRoomClient({
             "코드는 불러왔지만 보여 줄 파일이 없습니다. 민감 파일만 있거나 저장소가 비어 있습니다.",
         );
       }
+      showDone(
+        data.notice ||
+          `코드 ${visibleFiles.length}개 파일을 불러왔습니다.`,
+      );
       showToast(
         data.notice ||
           `코드 ${visibleFiles.length}개 파일을 불러왔습니다.`,
@@ -1009,6 +1105,7 @@ export default function MeetingRoomClient({
       const message =
         caught instanceof Error ? caught.message : "코드를 불러오지 못했습니다.";
       setError(message);
+      showFailed(message);
       showToast(message);
     } finally {
       setBusy(false);
@@ -1105,6 +1202,7 @@ export default function MeetingRoomClient({
     }
     setError(null);
     setBusy(true);
+    showWorking("합동 검토 중");
     try {
       const response = await fetch(`/api/sessions/${selectedSessionId}/review`, {
         method: "POST",
@@ -1137,10 +1235,12 @@ export default function MeetingRoomClient({
             .join(" / ") || data.error;
         throw new Error(detail || "합동 검토에 실패했습니다.");
       }
+      showDone("합동 검토를 마쳤습니다.");
     } catch (caught) {
-      setError(
-        caught instanceof Error ? caught.message : "합동 검토에 실패했습니다.",
-      );
+      const message =
+        caught instanceof Error ? caught.message : "합동 검토에 실패했습니다.";
+      setError(message);
+      showFailed(message);
     } finally {
       setBusy(false);
     }
@@ -1149,6 +1249,7 @@ export default function MeetingRoomClient({
   async function handleHealthCheck() {
     setChecking(true);
     setError(null);
+    showWorking("연결 점검 중");
     try {
       const response = await fetch("/api/health-ai", { method: "POST" });
       const data = (await response.json()) as AiHealthReport & { error?: string };
@@ -1156,12 +1257,23 @@ export default function MeetingRoomClient({
         throw new Error(data.error || "연결 상태를 확인하지 못했습니다.");
       }
       setHealth(data);
+      const failed = data.results.filter((item) => !item.ok);
+      if (failed.length > 0) {
+        showFailed(
+          `연결 점검 실패: ${failed
+            .map((item) => `${item.provider}${item.error ? ` · ${item.error}` : ""}`)
+            .join(" / ")}`,
+        );
+      } else {
+        showDone("연결 점검을 마쳤습니다.");
+      }
     } catch (caught) {
-      setError(
+      const message =
         caught instanceof Error
           ? caught.message
-          : "연결 상태를 확인하지 못했습니다.",
-      );
+          : "연결 상태를 확인하지 못했습니다.";
+      setError(message);
+      showFailed(message);
     } finally {
       setChecking(false);
     }
@@ -1344,7 +1456,7 @@ export default function MeetingRoomClient({
           disabled={checking}
           className="text-sm text-blue-300 underline disabled:opacity-60"
         >
-          {checking ? "연결 점검 중..." : "3사 AI 연결 상태 점검"}
+          {checking ? "연결 점검 중" : "3사 AI 연결 상태 점검"}
         </button>
         {health ? (
           <ul className="mt-2 space-y-1 text-xs text-[#8B949E]">
@@ -1456,7 +1568,7 @@ export default function MeetingRoomClient({
             onClick={() => void runDiscuss("round1")}
             className={BTN_PRIMARY}
           >
-            {busy ? "진행 중..." : "1차 회의 시작"}
+            {busy ? "1차 의견 작성 중" : "1차 회의 시작"}
           </button>
         </div>
       ) : null}
@@ -1515,7 +1627,7 @@ export default function MeetingRoomClient({
               onClick={() => void runCrossDiscuss()}
               className={BTN_PRIMARY}
             >
-              {busy ? "교차 토론 중..." : "서로 의견 읽고 교차 토론 시작"}
+              {busy ? "교차 토론 중" : "서로 의견 읽고 교차 토론 시작"}
             </button>
           ) : null}
           {crossRounds.map((round) => (
@@ -1574,7 +1686,7 @@ export default function MeetingRoomClient({
                             onClick={() => void runCrossDiscuss()}
                             className={BTN_PRIMARY}
                           >
-                            추가 토론 계속
+                            {busy ? "교차 토론 중" : "추가 토론 계속"}
                           </button>
                           <button
                             type="button"
@@ -1582,7 +1694,7 @@ export default function MeetingRoomClient({
                             onClick={() => void runFinalize()}
                             className={BTN_BLUE}
                           >
-                            합의안으로 최종 지시문 생성
+                            {busy ? "최종 지시문 작성 중" : "합의안으로 최종 지시문 생성"}
                           </button>
                         </div>
                       </div>
@@ -1630,7 +1742,7 @@ export default function MeetingRoomClient({
                   onClick={() => void runCrossDiscuss()}
                   className={BTN_PRIMARY}
                 >
-                  추가 토론 계속
+                  {busy ? "교차 토론 중" : "추가 토론 계속"}
                 </button>
               ) : null}
               <button
@@ -1639,9 +1751,11 @@ export default function MeetingRoomClient({
                 onClick={() => void runFinalize()}
                 className={BTN_BLUE}
               >
-                {crossRounds.length > 0
-                  ? "합의안으로 최종 지시문 생성"
-                  : "최종 지시문 생성"}
+                {busy
+                  ? "최종 지시문 작성 중"
+                  : crossRounds.length > 0
+                    ? "합의안으로 최종 지시문 생성"
+                    : "최종 지시문 생성"}
               </button>
             </div>
           </div>
@@ -1673,20 +1787,20 @@ export default function MeetingRoomClient({
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              disabled={!finalPrompt || currentSession?.status === "running"}
+              disabled={!finalPrompt || grokStarting || currentSession?.status === "running"}
               onClick={() => void handleRunGrok()}
               className={BTN_PRIMARY}
             >
-              그록빌드 실행
+              {grokStarting || currentSession?.status === "running" ? "그록빌드 실행 중" : "그록빌드 실행"}
             </button>
             {canRetryNow && (grokView?.run?.status === "failed" || grokView?.run?.status === "halted" || reviewFinished) ? (
               <button
                 type="button"
-                disabled={currentSession?.status === "running"}
+                disabled={grokStarting || currentSession?.status === "running"}
                 onClick={() => void handleRunGrok()}
                 className="rounded-xl bg-amber-500 px-4 py-2 text-sm font-medium text-[#0F1117] disabled:opacity-50"
               >
-                재수정 실행
+                {grokStarting || currentSession?.status === "running" ? "그록빌드 실행 중" : "재수정 실행"}
               </button>
             ) : null}
             {grokView?.prUrl ? (
@@ -1705,7 +1819,7 @@ export default function MeetingRoomClient({
               onClick={() => void handleMergeAndSync()}
               className={BTN_PRIMARY}
             >
-              승인 및 자동 반영
+              {busy ? "승인 및 자동 반영 중" : "승인 및 자동 반영"}
             </button>
           </div>
           {mergeNotice ? (
@@ -1774,7 +1888,7 @@ export default function MeetingRoomClient({
                   onClick={() => void handleReview()}
                   className={`mt-3 ${BTN_BLUE}`}
                 >
-                  결과 합동 검토 시작
+                  {busy ? "합동 검토 중" : "결과 합동 검토 시작"}
                 </button>
               </article>
             )}
@@ -1784,11 +1898,11 @@ export default function MeetingRoomClient({
             {canRetryNow ? (
               <button
                 type="button"
-                disabled={currentSession?.status === "running"}
+                disabled={grokStarting || currentSession?.status === "running"}
                 onClick={() => void handleRunGrok()}
                 className="rounded-xl bg-amber-500 px-4 py-2 text-sm font-medium text-[#0F1117] disabled:opacity-50"
               >
-                재수정 실행
+                {grokStarting || currentSession?.status === "running" ? "그록빌드 실행 중" : "재수정 실행"}
               </button>
             ) : null}
             {grokView?.prUrl ? (
@@ -1807,7 +1921,7 @@ export default function MeetingRoomClient({
               onClick={() => void handleMergeAndSync()}
               className={BTN_PRIMARY}
             >
-              승인 및 자동 반영
+              {busy ? "승인 및 자동 반영 중" : "승인 및 자동 반영"}
             </button>
           </div>
           {mergeNotice ? (
@@ -1873,7 +1987,7 @@ export default function MeetingRoomClient({
               onClick={() => void handleSyncCode()}
               className={BTN_PRIMARY}
             >
-              최신 코드 불러오기
+              {busy ? "코드 불러오는 중" : "최신 코드 불러오기"}
             </button>
             <p className="text-xs text-[#8B949E]">
               마지막 동기화 시각:{" "}
@@ -1955,7 +2069,7 @@ export default function MeetingRoomClient({
                   onClick={() => void handleMergeAndSync()}
                   className={BTN_PRIMARY}
                 >
-                  승인 및 자동 반영
+                  {busy ? "승인 및 자동 반영 중" : "승인 및 자동 반영"}
                 </button>
                 {mergeNotice ? (
                   <p className="whitespace-pre-wrap text-xs text-[#C9D1D9]">{mergeNotice}</p>
@@ -2023,7 +2137,7 @@ export default function MeetingRoomClient({
               onClick={() => void handleReview()}
               className={BTN_BLUE}
             >
-              결과 합동 검토 시작
+              {busy ? "합동 검토 중" : "결과 합동 검토 시작"}
             </button>
             <article className={`${CARD} p-3`}>
               <h3 className="text-sm font-semibold">이번 회의 사용량·예상 비용</h3>
@@ -2081,6 +2195,21 @@ export default function MeetingRoomClient({
           Gemini는 구조, ChatGPT는 흐름, Claude는 구현과 최종 지시문을 맡습니다.
         </p>
       </header>
+
+      {workStatus ? (
+        <p
+          role="status"
+          className={`border-b px-5 py-2 text-sm ${
+            workStatus.kind === "failed"
+              ? "border-red-500/30 bg-red-500/10 text-red-300"
+              : workStatus.kind === "done"
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                : "border-amber-500/30 bg-amber-500/10 text-amber-100"
+          }`}
+        >
+          {workStatus.text}
+        </p>
+      ) : null}
 
       {error ? (
         <p className="border-b border-red-500/30 bg-red-500/10 px-5 py-2 text-sm text-red-300">
