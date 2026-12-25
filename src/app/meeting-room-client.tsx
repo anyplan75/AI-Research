@@ -253,6 +253,11 @@ export default function MeetingRoomClient({
   const [usage, setUsage] = useState<UsageReport | null>(null);
   const [grokView, setGrokView] = useState<GrokRunView | null>(null);
   const [grokNotice, setGrokNotice] = useState<string | null>(null);
+  const [mergeNotice, setMergeNotice] = useState<string | null>(null);
+  const [workDirDraft, setWorkDirDraft] = useState(
+    initialProjects[0]?.work_dir ?? "",
+  );
+  const [workDirNotice, setWorkDirNotice] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -292,6 +297,7 @@ export default function MeetingRoomClient({
   };
   const selectedProject =
     projects.find((item) => item.id === selectedProjectId) ?? null;
+  const canMergeAndSync = grokView?.run?.status === "success";
   const reviewFinished =
     currentSession?.status === "reviewed" ||
     Boolean(reviewOpinions.gemini || reviewOpinions.chatgpt || reviewOpinions.claude.length);
@@ -377,6 +383,12 @@ export default function MeetingRoomClient({
     }
     setProjects(projectData.projects ?? []);
     setSessions(sessionData.sessions ?? []);
+    const refreshed = (projectData.projects ?? []).find(
+      (item) => item.id === selectedProjectId,
+    );
+    if (refreshed) {
+      setWorkDirDraft(refreshed.work_dir ?? "");
+    }
   }
 
   async function loadSession(sessionId: number) {
@@ -434,6 +446,7 @@ export default function MeetingRoomClient({
     }
     setError(null);
     setGrokNotice(null);
+    setMergeNotice(null);
     try {
       const response = await fetch(`/api/sessions/${selectedSessionId}/run-grok`, {
         method: "POST",
@@ -461,6 +474,83 @@ export default function MeetingRoomClient({
       setError(
         caught instanceof Error ? caught.message : "그록빌드를 시작하지 못했습니다.",
       );
+    }
+  }
+
+  async function handleMergeAndSync() {
+    if (!selectedSessionId) {
+      setError("먼저 왼쪽에서 회의를 만들거나 골라 주세요.");
+      return;
+    }
+    if (grokView?.run?.status !== "success") {
+      setMergeNotice("성공한 실행이 있을 때만 승인하고 반영할 수 있습니다.");
+      return;
+    }
+    setError(null);
+    setMergeNotice(null);
+    setBusy(true);
+    try {
+      const response = await fetch(
+        `/api/sessions/${selectedSessionId}/merge-and-sync`,
+        { method: "POST" },
+      );
+      const data = (await response.json()) as {
+        error?: string;
+        messages?: string[];
+        merged?: boolean;
+      };
+      const text =
+        (data.messages && data.messages.length > 0
+          ? data.messages.join(" ")
+          : data.error) || "승인과 자동 반영을 진행하지 못했습니다.";
+      setMergeNotice(text);
+      if (!response.ok) {
+        throw new Error(data.error || text);
+      }
+      showToast(data.merged ? "승인 결과를 확인하세요." : "반영 결과를 확인하세요.");
+    } catch (caught) {
+      setError(
+        caught instanceof Error
+          ? caught.message
+          : "승인과 자동 반영을 진행하지 못했습니다.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveWorkDir() {
+    if (!selectedProjectId) {
+      setError("먼저 프로젝트를 골라 주세요.");
+      return;
+    }
+    setError(null);
+    setWorkDirNotice(null);
+    setBusy(true);
+    try {
+      const response = await fetch(`/api/projects/${selectedProjectId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ work_dir: workDirDraft }),
+      });
+      const data = (await response.json()) as { project?: Project; error?: string };
+      if (!response.ok || !data.project) {
+        throw new Error(data.error || "작업 폴더를 저장하지 못했습니다.");
+      }
+      await refreshLists();
+      setWorkDirDraft(data.project.work_dir ?? "");
+      setWorkDirNotice(
+        data.project.work_dir
+          ? "작업 폴더를 저장했습니다."
+          : "작업 폴더를 비웠습니다. 병합 뒤 로컬 반영은 건너뜁니다.",
+      );
+    } catch (caught) {
+      const message =
+        caught instanceof Error ? caught.message : "작업 폴더를 저장하지 못했습니다.";
+      setWorkDirNotice(message);
+      setError(message);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -518,6 +608,8 @@ export default function MeetingRoomClient({
       setProjectModalOpen(false);
       await refreshLists();
       setSelectedProjectId(data.project.id);
+      setWorkDirDraft(data.project.work_dir ?? "");
+      setWorkDirNotice(null);
       setSelectedSessionId(null);
       setCurrentSession(null);
       setMessages([]);
@@ -1010,6 +1102,8 @@ export default function MeetingRoomClient({
                     onClick={() => {
                       loadSeq.current += 1;
                       setSelectedProjectId(project.id);
+                      setWorkDirDraft(project.work_dir ?? "");
+                      setWorkDirNotice(null);
                       setSelectedSessionId(null);
                       setCurrentSession(null);
                       setMessages([]);
@@ -1036,6 +1130,33 @@ export default function MeetingRoomClient({
                     삭제
                   </button>
                 </div>
+                {selected ? (
+                  <div className={`${CARD} grid gap-2 p-3`}>
+                    <label className="grid gap-1 text-xs text-[#8B949E]">
+                      작업 폴더
+                      <input
+                        value={workDirDraft}
+                        onChange={(event) => setWorkDirDraft(event.target.value)}
+                        className={INPUT}
+                        placeholder="~/Dev/Smart-Clip"
+                      />
+                    </label>
+                    <p className="text-xs leading-5 text-[#8B949E]">
+                      승인 뒤 이 폴더가 깨끗할 때만 기본 브랜치를 받아 옵니다.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleSaveWorkDir()}
+                      className={BTN_GHOST}
+                    >
+                      작업 폴더 저장
+                    </button>
+                    {workDirNotice ? (
+                      <p className="text-xs text-[#C9D1D9]">{workDirNotice}</p>
+                    ) : null}
+                  </div>
+                ) : null}
                 {selected ? (
                   <ul className="ml-2 space-y-2 border-l border-[#2A313C] pl-3">
                     {sessionsForProject.length === 0 ? (
@@ -1357,7 +1478,28 @@ export default function MeetingRoomClient({
                 재수정 실행
               </button>
             ) : null}
+            {grokView?.prUrl ? (
+              <a
+                href={grokView.prUrl}
+                target="_blank"
+                rel="noreferrer"
+                className={BTN_BLUE}
+              >
+                GitHub PR 확인
+              </a>
+            ) : null}
+            <button
+              type="button"
+              disabled={busy || !canMergeAndSync}
+              onClick={() => void handleMergeAndSync()}
+              className={BTN_PRIMARY}
+            >
+              승인 및 자동 반영
+            </button>
           </div>
+          {mergeNotice ? (
+            <p className="whitespace-pre-wrap text-sm text-[#C9D1D9]">{mergeNotice}</p>
+          ) : null}
           {grokNotice ? (
             <p className="text-sm text-red-300">{grokNotice}</p>
           ) : grokView?.missingCommand ? (
@@ -1448,7 +1590,18 @@ export default function MeetingRoomClient({
                 GitHub PR 확인
               </a>
             ) : null}
+            <button
+              type="button"
+              disabled={busy || !canMergeAndSync}
+              onClick={() => void handleMergeAndSync()}
+              className={BTN_PRIMARY}
+            >
+              승인 및 자동 반영
+            </button>
           </div>
+          {mergeNotice ? (
+            <p className="whitespace-pre-wrap text-sm text-[#C9D1D9]">{mergeNotice}</p>
+          ) : null}
         </div>
       ) : null}
     </section>
@@ -1584,6 +1737,17 @@ export default function MeetingRoomClient({
                   >
                     GitHub PR 확인
                   </a>
+                ) : null}
+                <button
+                  type="button"
+                  disabled={busy || !canMergeAndSync}
+                  onClick={() => void handleMergeAndSync()}
+                  className={BTN_PRIMARY}
+                >
+                  승인 및 자동 반영
+                </button>
+                {mergeNotice ? (
+                  <p className="whitespace-pre-wrap text-xs text-[#C9D1D9]">{mergeNotice}</p>
                 ) : null}
                 <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-xl bg-[#0F1117] p-3 text-xs">
                   {grokView.run.stdout_log || "(표준 출력이 아직 없습니다.)"}

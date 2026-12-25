@@ -31,8 +31,16 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
 - DB 백업은 `scripts/backup-db.sh`를 쓴다.
 - 그록빌드 명령은 `.env.local`의 `GROKBUILD_CMD`를 읽고, 없거나 실행 파일이 없으면 `/Users/anyplan/.local/bin/agent`를 쓴다. 키 값은 코드에 넣지 않는다.
 - 작업 브랜치만 push하고 main/master 직접 push는 막는다.
+- 프로젝트마다 실제 작업 폴더 `work_dir`를 둘 수 있다. 승인 반영은 성공한 작업 브랜치 PR만 합치고, 작업 폴더가 깨끗할 때만 pull한다.
 - launchd 등록 전에 포트 3456이 쓰이면 Docker를 끄지 않는다.
 - 역할 지시문은 `src/lib/prompts.ts`에만 두고, 화면 코드로 내보내지 않는다.
 - GitHub 토큰은 `.env.local`의 `GITHUB_TOKEN`만 사용하고, 로그와 화면에 값을 남기지 않는다.
 - 미러 저장소는 `REPOS_BASE_DIR` 아래(기본 `.mirror-repos/`)에만 둔다.
 - `node_modules`, 빌드 산출물, 긴 로그 전체는 읽지 않는다.
+
+## 비밀 열쇠 위치와 제미나이 키 교체
+
+- API 키는 맥미니 Dev 폴더의 `/Users/anyplan/Dev/.pass` 파일에 들어 있습니다.
+- 키 값은 코드·문서·채팅·로그·깃허브에 적지 않습니다. 필요할 때만 그 파일에서 읽어 이 프로젝트의 비밀 파일(`.env`, `.env.local`, 비밀암호 파일 등)에 넣습니다.
+- 기존 제미나이(Gemini) API 키가 바뀌었습니다. 이 프로젝트가 `GEMINI_API_KEY` 또는 제미나이를 쓰면, 예전 키를 그대로 두지 말고 `.pass`의 새 제미나이 키로 교체합니다.
+- 클라우드 비밀 저장소(Firebase Secret 등)에 제미나이 키가 있으면 거기도 새 키로 바꿉니다.
