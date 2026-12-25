@@ -1198,6 +1198,7 @@ export default function MeetingRoomClient({
     }
     setError(null);
     setBusy(true);
+    showWorking("합동 검토 중");
     try {
       const response = await fetch(`/api/sessions/${selectedSessionId}/review`, {
         method: "POST",
@@ -1230,10 +1231,12 @@ export default function MeetingRoomClient({
             .join(" / ") || data.error;
         throw new Error(detail || "합동 검토에 실패했습니다.");
       }
+      showDone("합동 검토를 마쳤습니다.");
     } catch (caught) {
-      setError(
-        caught instanceof Error ? caught.message : "합동 검토에 실패했습니다.",
-      );
+      const message =
+        caught instanceof Error ? caught.message : "합동 검토에 실패했습니다.";
+      setError(message);
+      showFailed(message);
     } finally {
       setBusy(false);
     }
@@ -1881,7 +1884,7 @@ export default function MeetingRoomClient({
                   onClick={() => void handleReview()}
                   className={`mt-3 ${BTN_BLUE}`}
                 >
-                  결과 합동 검토 시작
+                  {busy ? "합동 검토 중" : "결과 합동 검토 시작"}
                 </button>
               </article>
             )}
@@ -2130,7 +2133,7 @@ export default function MeetingRoomClient({
               onClick={() => void handleReview()}
               className={BTN_BLUE}
             >
-              결과 합동 검토 시작
+              {busy ? "합동 검토 중" : "결과 합동 검토 시작"}
             </button>
             <article className={`${CARD} p-3`}>
               <h3 className="text-sm font-semibold">이번 회의 사용량·예상 비용</h3>
