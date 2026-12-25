@@ -1,6 +1,7 @@
 /**
- * 성공한 그록빌드 작업 브랜치의 Pull Request를 기본 브랜치에 합치고,
- * 프로젝트 작업 폴더가 깨끗할 때만 최신 기본 브랜치를 받아 옵니다.
+ * 성공한 그록빌드 작업 브랜치의 Pull Request를 기준 브랜치에 합치고,
+ * 프로젝트 작업 폴더가 깨끗할 때만 그 기준 브랜치를 받아 옵니다.
+ * PR이 없으면 GitHub에서 만든 뒤 합칩니다.
  * main/master에는 직접 push하지 않습니다. 토큰 값은 로그·화면에 넣지 않습니다.
  */
 
@@ -23,6 +24,7 @@ import {
   normalizeBranch,
   normalizeGithubUrl,
   readGithubToken,
+  readSyncMeta,
 } from "@/lib/git-sync";
 
 const execFileAsync = promisify(execFile);
@@ -42,6 +44,7 @@ export type MergeSyncResult = {
   skipReason: "dirty" | "no_work_dir" | "unsafe" | "merge_failed" | null;
   branchName: string | null;
   defaultBranch: string | null;
+  baseBranch: string | null;
   prUrl: string | null;
   messages: string[];
   error?: string;
@@ -275,31 +278,100 @@ async function githubJson<T>(
   return { ok: true, status: response.status, data, message: "" };
 }
 
+/**
+ * 프로젝트가 실제로 불러온 기준 브랜치를 고릅니다.
+ * 동기화 기록이 있으면 그 브랜치를 쓰고, 없으면 설정된 기본 브랜치를 씁니다.
+ * 예: Smart-Clip은 main이 아니라 cursor/smart-clip-app-3163일 수 있습니다.
+ */
+export function resolveMergeBaseBranch(project: Project): string {
+  const synced = readSyncMeta(project.id)?.branch?.trim();
+  if (synced) {
+    return normalizeBranch(synced);
+  }
+  return normalizeBranch(project.default_branch);
+}
+
 async function findBranchPullRequest(
   owner: string,
   repo: string,
   branchName: string,
-  defaultBranch: string,
+  baseBranch: string,
   token: string,
 ): Promise<GithubPull | null> {
   const url =
     `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls` +
     `?state=all&head=${encodeURIComponent(`${owner}:${branchName}`)}` +
-    `&base=${encodeURIComponent(defaultBranch)}&per_page=20`;
+    `&per_page=20`;
   const result = await githubJson<GithubPull[]>(url, token);
   if (!result.ok || !Array.isArray(result.data)) {
     throw new Error(result.message || "Pull Request 목록을 읽지 못했습니다.");
   }
 
   const matched = result.data.filter(
-    (item) =>
-      item.head?.ref === branchName &&
-      item.base?.ref === defaultBranch,
+    (item) => item.head?.ref === branchName && item.base?.ref === baseBranch,
   );
   const open = matched.find((item) => item.state === "open");
   if (open) return open;
   const merged = matched.find((item) => Boolean(item.merged_at));
-  return merged ?? null;
+  if (merged) return merged;
+
+  // 같은 작업 브랜치가 다른 기준으로 이미 열려 있으면, 잘못된 기준으로 합치지 않습니다.
+  const otherOpen = result.data.find(
+    (item) =>
+      item.head?.ref === branchName &&
+      item.state === "open" &&
+      item.base?.ref &&
+      item.base.ref !== baseBranch,
+  );
+  if (otherOpen) {
+    throw new Error(
+      `이 작업 브랜치 Pull Request는 ${otherOpen.base?.ref}를 대상으로 열려 있습니다. 기준 브랜치 ${baseBranch}와 달라서 합치지 않았습니다.`,
+    );
+  }
+
+  return null;
+}
+
+async function createPullRequest(
+  owner: string,
+  repo: string,
+  branchName: string,
+  baseBranch: string,
+  token: string,
+): Promise<GithubPull> {
+  const url =
+    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls`;
+  const result = await githubJson<GithubPull>(url, token, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title: `회의실 자동 반영: ${branchName}`,
+      head: branchName,
+      base: baseBranch,
+      body: "회의실에서 성공한 작업 브랜치를 기준 브랜치에 합치기 위해 만든 Pull Request입니다.",
+    }),
+  });
+  if (result.ok && result.data?.number) {
+    return result.data;
+  }
+
+  // 이미 같은 브랜치 PR이 있으면 다시 찾아서 이어 갑니다.
+  const existing = await findBranchPullRequest(
+    owner,
+    repo,
+    branchName,
+    baseBranch,
+    token,
+  );
+  if (existing) return existing;
+
+  if (result.status === 403) {
+    throw new Error(
+      "GitHub 토큰에 Pull Request를 만들 권한이 없습니다. 토큰에 Pull requests 쓰기 권한을 준 뒤 다시 눌러 주세요.",
+    );
+  }
+
+  throw new Error(result.message || "Pull Request를 만들지 못했습니다.");
 }
 
 async function mergePullRequest(
@@ -317,6 +389,11 @@ async function mergePullRequest(
     body: JSON.stringify({ merge_method: "merge" }),
   });
   if (!result.ok) {
+    if (result.status === 403) {
+      throw new Error(
+        "GitHub 토큰에 Pull Request를 합칠 권한이 없습니다. 토큰 권한을 확인한 뒤 다시 눌러 주세요.",
+      );
+    }
     throw new Error(result.message || "Pull Request를 합치지 못했습니다.");
   }
 }
@@ -372,6 +449,7 @@ function failResult(
     skipReason: extra?.skipReason ?? "merge_failed",
     branchName: extra?.branchName ?? null,
     defaultBranch: extra?.defaultBranch ?? null,
+    baseBranch: extra?.baseBranch ?? extra?.defaultBranch ?? null,
     prUrl: extra?.prUrl ?? null,
     messages: extra?.messages ?? [error],
     error,
@@ -379,7 +457,8 @@ function failResult(
 }
 
 /**
- * 성공한 작업 브랜치 PR을 기본 브랜치에 합치고, 가능하면 작업 폴더를 갱신합니다.
+ * 성공한 작업 브랜치 PR을 기준 브랜치에 합치고, 가능하면 작업 폴더를 갱신합니다.
+ * PR이 없으면 먼저 만듭니다.
  */
 export async function mergeAndSyncSession(sessionId: number): Promise<MergeSyncResult> {
   const session = getSession(sessionId);
@@ -419,13 +498,30 @@ export async function mergeAndSyncSession(sessionId: number): Promise<MergeSyncR
     return failResult(message, { branchName });
   }
 
-  // 기본 브랜치 반영은 GitHub Pull Request 병합으로만 합니다. main/master에는 직접 push하지 않습니다.
+  let baseBranch: string;
+  try {
+    baseBranch = resolveMergeBaseBranch(project);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "기준 브랜치 이름이 올바르지 않습니다.";
+    return failResult(message, { branchName, defaultBranch });
+  }
+
+  if (baseBranch === branchName) {
+    return failResult("작업 브랜치를 자기 자신에 합칠 수는 없습니다.", {
+      branchName,
+      defaultBranch,
+      baseBranch,
+    });
+  }
+
+  // 기준 브랜치 반영은 GitHub Pull Request 병합으로만 합니다. main/master에는 직접 push하지 않습니다.
 
   const token = readGithubToken();
   if (!token) {
     return failResult("GITHUB_TOKEN이 없습니다. .env.local에 넣어 주세요.", {
       branchName,
       defaultBranch,
+      baseBranch,
     });
   }
 
@@ -434,7 +530,7 @@ export async function mergeAndSyncSession(sessionId: number): Promise<MergeSyncR
     ownerRepo = parseGithubOwnerRepo(project.repo_url);
   } catch (error) {
     const message = error instanceof Error ? error.message : "저장소 주소를 읽지 못했습니다.";
-    return failResult(message, { branchName, defaultBranch });
+    return failResult(message, { branchName, defaultBranch, baseBranch });
   }
 
   let pull: GithubPull | null;
@@ -443,43 +539,49 @@ export async function mergeAndSyncSession(sessionId: number): Promise<MergeSyncR
       ownerRepo.owner,
       ownerRepo.repo,
       branchName,
-      defaultBranch,
+      baseBranch,
       token,
     );
+    if (!pull) {
+      pull = await createPullRequest(
+        ownerRepo.owner,
+        ownerRepo.repo,
+        branchName,
+        baseBranch,
+        token,
+      );
+    }
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Pull Request를 찾지 못했습니다.";
-    return failResult(maskSecrets(message, token), { branchName, defaultBranch });
-  }
-
-  if (!pull) {
-    return failResult(
-      "이 작업 브랜치의 Pull Request가 없습니다. 먼저 GitHub에서 PR을 만든 뒤 다시 눌러 주세요.",
-      { branchName, defaultBranch },
-    );
+    const message = error instanceof Error ? error.message : "Pull Request를 준비하지 못했습니다.";
+    return failResult(maskSecrets(message, token), { branchName, defaultBranch, baseBranch });
   }
 
   const messages: string[] = [];
+  if (!pull.merged_at && pull.state === "open") {
+    messages.push(`기준 브랜치 ${baseBranch}로 Pull Request를 준비했습니다.`);
+  }
   let merged = false;
   const alreadyMerged = Boolean(pull.merged_at);
 
   if (alreadyMerged) {
-    messages.push("이 Pull Request는 이미 기본 브랜치에 합쳐져 있습니다.");
+    messages.push(`이 Pull Request는 이미 ${baseBranch}에 합쳐져 있습니다.`);
     merged = true;
   } else if (pull.state !== "open") {
     return failResult(
       "열린 Pull Request가 아니라서 합치지 못했습니다.",
-      { branchName, defaultBranch, prUrl: pull.html_url },
+      { branchName, defaultBranch, baseBranch, prUrl: pull.html_url },
     );
   } else {
     try {
       await mergePullRequest(ownerRepo.owner, ownerRepo.repo, pull.number, token);
       merged = true;
-      messages.push(`Pull Request를 ${defaultBranch}에 합쳤습니다.`);
+      messages.push(`Pull Request를 ${baseBranch}에 합쳤습니다.`);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Pull Request를 합치지 못했습니다.";
       return failResult(maskSecrets(message, token), {
         branchName,
         defaultBranch,
+        baseBranch,
         prUrl: pull.html_url,
       });
     }
@@ -498,6 +600,7 @@ export async function mergeAndSyncSession(sessionId: number): Promise<MergeSyncR
       skipReason: "no_work_dir",
       branchName,
       defaultBranch,
+      baseBranch,
       prUrl: pull.html_url,
       messages,
     };
@@ -520,13 +623,14 @@ export async function mergeAndSyncSession(sessionId: number): Promise<MergeSyncR
       skipReason: "unsafe",
       branchName,
       defaultBranch,
+      baseBranch,
       prUrl: pull.html_url,
       messages,
     };
   }
 
   try {
-    const pullResult = await pullWorkDirIfClean(workDir, defaultBranch);
+    const pullResult = await pullWorkDirIfClean(workDir, baseBranch);
     if (pullResult.skipped && pullResult.dirty) {
       messages.push(DIRTY_WORK_DIR_MESSAGE);
       return {
@@ -539,6 +643,7 @@ export async function mergeAndSyncSession(sessionId: number): Promise<MergeSyncR
         skipReason: "dirty",
         branchName,
         defaultBranch,
+        baseBranch,
         prUrl: pull.html_url,
         messages,
       };
@@ -555,6 +660,7 @@ export async function mergeAndSyncSession(sessionId: number): Promise<MergeSyncR
       skipReason: null,
       branchName,
       defaultBranch,
+      baseBranch,
       prUrl: pull.html_url,
       messages,
     };
@@ -571,6 +677,7 @@ export async function mergeAndSyncSession(sessionId: number): Promise<MergeSyncR
       skipReason: null,
       branchName,
       defaultBranch,
+      baseBranch,
       prUrl: pull.html_url,
       messages,
       error: maskSecrets(message, token),

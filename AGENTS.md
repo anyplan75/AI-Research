@@ -31,11 +31,12 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
 - DB 백업은 `scripts/backup-db.sh`를 쓴다.
 - 그록빌드 명령은 `.env.local`의 `GROKBUILD_CMD`를 읽고, 없거나 실행 파일이 없으면 `/Users/anyplan/.local/bin/agent`를 쓴다. 키 값은 코드에 넣지 않는다.
 - 작업 브랜치만 push하고 main/master 직접 push는 막는다.
-- 프로젝트마다 실제 작업 폴더 `work_dir`를 둘 수 있다. 승인 반영은 성공한 작업 브랜치 PR만 합치고, 작업 폴더가 깨끗할 때만 pull한다.
+- 프로젝트마다 실제 작업 폴더 `work_dir`를 둘 수 있다. 승인 반영은 성공한 작업 브랜치 PR을 실제로 불러온 기준 브랜치에 합친다. PR이 없으면 만든 뒤 합치고, 작업 폴더가 깨끗할 때만 그 기준 브랜치를 pull한다.
 - launchd 등록 전에 포트 3456이 쓰이면 Docker를 끄지 않는다.
 - 역할 지시문은 `src/lib/prompts.ts`에만 두고, 화면 코드로 내보내지 않는다.
 - 1차 의견은 덮어쓰지 않는다. 교차 토론은 `cross_discuss` 단계로 시간순 저장한다.
 - GitHub 토큰은 `.env.local`의 `GITHUB_TOKEN`만 사용하고, 로그와 화면에 값을 남기지 않는다.
+- 승인 반영에서 PR을 만들려면 그 토큰에 Pull requests 쓰기 권한이 필요하다.
 - 미러 저장소는 `REPOS_BASE_DIR` 아래(기본 `.mirror-repos/`)에만 둔다.
 - `node_modules`, 빌드 산출물, 긴 로그 전체는 읽지 않는다.
 
