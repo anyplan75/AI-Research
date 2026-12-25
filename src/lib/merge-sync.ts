@@ -365,6 +365,12 @@ async function createPullRequest(
   );
   if (existing) return existing;
 
+  if (result.status === 403) {
+    throw new Error(
+      "GitHub 토큰에 Pull Request를 만들 권한이 없습니다. 토큰에 Pull requests 쓰기 권한을 준 뒤 다시 눌러 주세요.",
+    );
+  }
+
   throw new Error(result.message || "Pull Request를 만들지 못했습니다.");
 }
 
@@ -383,6 +389,11 @@ async function mergePullRequest(
     body: JSON.stringify({ merge_method: "merge" }),
   });
   if (!result.ok) {
+    if (result.status === 403) {
+      throw new Error(
+        "GitHub 토큰에 Pull Request를 합칠 권한이 없습니다. 토큰 권한을 확인한 뒤 다시 눌러 주세요.",
+      );
+    }
     throw new Error(result.message || "Pull Request를 합치지 못했습니다.");
   }
 }
