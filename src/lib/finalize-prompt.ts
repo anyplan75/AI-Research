@@ -15,6 +15,7 @@ import {
   extractCheckedFilesContext,
   mergeDiscussCodeContext,
 } from "@/lib/project-context";
+import { ensureSafetyRules } from "@/lib/local-apply";
 import {
   CLAUDE_ROUND2_SYSTEM,
   buildRound2UserPrompt,
@@ -101,7 +102,9 @@ export async function finalizeSessionPrompt(session: Session) {
     session_id: session.id,
     stage: "round2",
     role: "claude",
-    content: resultContent(result.ok, result.text, result.error),
+    content: result.ok
+      ? ensureSafetyRules(resultContent(result.ok, result.text, result.error))
+      : resultContent(result.ok, result.text, result.error),
     input_tokens: result.inputTokens,
     output_tokens: result.outputTokens,
   });
@@ -128,7 +131,7 @@ export async function finalizeSessionPrompt(session: Session) {
 
   const updated = updateSession(session.id, {
     status: "prompt_ready",
-    final_prompt: result.text,
+    final_prompt: ensureSafetyRules(result.text),
   });
 
   return Response.json(
