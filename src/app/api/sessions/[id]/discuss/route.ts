@@ -6,10 +6,10 @@
  * 모델 이름은 ai-config.ts만 사용하고, 키 값은 응답에 넣지 않습니다.
  */
 
-import { callAiProvider, callAllProvidersRound1 } from "@/lib/ai-discuss";
+import { callAllProvidersRound1 } from "@/lib/ai-discuss";
+import { finalizeSessionPrompt } from "@/lib/finalize-prompt";
 import {
   createMessage,
-  findLatestMessage,
   getSession,
   listMessages,
   updateSession,
@@ -19,15 +19,10 @@ import {
 import {
   CHATGPT_ROUND1_SYSTEM,
   CLAUDE_ROUND1_SYSTEM,
-  CLAUDE_ROUND2_SYSTEM,
   GEMINI_ROUND1_SYSTEM,
   buildRound1UserPrompt,
-  buildRound2UserPrompt,
 } from "@/lib/prompts";
-import {
-  extractCheckedFilesContext,
-  mergeDiscussCodeContext,
-} from "@/lib/project-context";
+import { mergeDiscussCodeContext } from "@/lib/project-context";
 
 export const dynamic = "force-dynamic";
 // 세 모델을 기다리므로 기본보다 길게 기다립니다.
@@ -60,15 +55,6 @@ function sessionPayload(session: Session, extra?: Record<string, unknown>) {
 function resultContent(ok: boolean, text: string, error?: string): string {
   if (ok && text.trim()) return text.trim();
   return error?.trim() || "모델 호출에 실패했습니다.";
-}
-
-/** 1차 의견이 실제 모델 답인지 봅니다. 키 없음·호출 실패 문구는 의견으로 쓰지 않습니다. */
-function isFailedOpinion(content: string): boolean {
-  return (
-    content.includes("키가 없습니다") ||
-    content.includes("호출에 실패") ||
-    content.includes("빈 답을 돌려줬습니다")
-  );
 }
 
 async function handleRound1(
@@ -164,103 +150,7 @@ async function handleUserFeedback(session: Session, feedback: string) {
 }
 
 async function handleRound2(session: Session) {
-  const messages = listMessages(session.id);
-  const agenda = findLatestMessage(messages, "round1", "user")?.content ?? "";
-  const codeContext =
-    findLatestMessage(messages, "round1", "system")?.content ?? "";
-  const gemini = findLatestMessage(messages, "round1", "gemini");
-  const chatgpt = findLatestMessage(messages, "round1", "chatgpt");
-  const claude = findLatestMessage(messages, "round1", "claude");
-  const feedback =
-    findLatestMessage(messages, "user_feedback", "user")?.content ?? "";
-
-  if (!agenda || !gemini || !chatgpt || !claude) {
-    return Response.json(
-      { error: "먼저 1차 회의를 진행해 주세요." },
-      { status: 400 },
-    );
-  }
-
-  if (
-    isFailedOpinion(gemini.content) ||
-    isFailedOpinion(chatgpt.content) ||
-    isFailedOpinion(claude.content)
-  ) {
-    return Response.json(
-      {
-        error:
-          "1차 회의가 성공한 뒤에 최종 지시문을 만들 수 있습니다. 키와 연결 상태를 확인해 주세요.",
-      },
-      { status: 400 },
-    );
-  }
-
-  // 2차 때도 최신 프로젝트 구조를 앞에 두고, 1차에 붙인 체크 파일은 뒤에 유지합니다.
-  const mergedContext = mergeDiscussCodeContext(
-    session.project_id,
-    extractCheckedFilesContext(codeContext),
-  );
-
-  const userPrompt = buildRound2UserPrompt({
-    agenda,
-    codeContext: mergedContext,
-    geminiOpinion: gemini.content,
-    chatgptOpinion: chatgpt.content,
-    claudeOpinion: claude.content,
-    userFeedback: feedback,
-  });
-
-  const result = await callAiProvider(
-    "claude",
-    CLAUDE_ROUND2_SYSTEM,
-    userPrompt,
-  );
-
-  createMessage({
-    session_id: session.id,
-    stage: "round2",
-    role: "claude",
-    content: resultContent(result.ok, result.text, result.error),
-    input_tokens: result.inputTokens,
-    output_tokens: result.outputTokens,
-  });
-
-  if (!result.ok) {
-    const updated = updateSession(session.id, { status: "discussing" });
-    return Response.json(
-      sessionPayload(updated, {
-        error:
-          result.error ||
-          "최종 지시문을 만들지 못했습니다. Claude 키와 연결 상태를 확인해 주세요.",
-        result: {
-          provider: result.provider,
-          ok: false,
-          model: result.model,
-          error: result.error,
-          input_tokens: result.inputTokens,
-          output_tokens: result.outputTokens,
-        },
-      }),
-      { status: 502 },
-    );
-  }
-
-  const updated = updateSession(session.id, {
-    status: "prompt_ready",
-    final_prompt: result.text,
-  });
-
-  return Response.json(
-    sessionPayload(updated, {
-      result: {
-        provider: result.provider,
-        ok: true,
-        model: result.model,
-        input_tokens: result.inputTokens,
-        output_tokens: result.outputTokens,
-      },
-    }),
-  );
+  return finalizeSessionPrompt(session);
 }
 
 export async function POST(

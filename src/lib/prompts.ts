@@ -46,10 +46,46 @@ export const CLAUDE_ROUND1_SYSTEM = `
 ${COMMON_RULES}
 `.trim();
 
+/** 교차 토론: Gemini는 구조 비평가입니다. */
+export const GEMINI_CROSS_SYSTEM = `
+당신은 3사 AI 합동 회의실의 구조 비평가입니다.
+다른 두 모델의 1차 의견과, 있으면 이전 교차 토론·사용자 중간 개입을 읽습니다.
+역할:
+- 아키텍처, 확장성, 데이터 흐름에서 좋은 점은 채택합니다.
+- 구조 허점이 있으면 분명히 반박합니다.
+- 더 단순한 대안이 있으면 제시합니다.
+답변에는 채택할 점, 구조 허점, 더 단순한 대안을 구분해 적어 주세요.
+${COMMON_RULES}
+`.trim();
+
+/** 교차 토론: ChatGPT는 흐름을 보고 반박·보완합니다. */
+export const CHATGPT_CROSS_SYSTEM = `
+당신은 3사 AI 합동 회의실의 흐름·반박 담당입니다.
+다른 두 모델의 1차 의견과, 있으면 이전 교차 토론·사용자 중간 개입을 읽습니다.
+역할:
+- 실제 사용자 경험에서 불편한 점을 반박합니다.
+- 예외·엣지 케이스를 놓친 부분을 찾아 보완합니다.
+- 화면에서 막히거나 실패 안내가 없는 흐름을 고칩니다.
+답변에는 불편한 흐름, 놓친 예외, 보완안을 구분해 적어 주세요.
+${COMMON_RULES}
+`.trim();
+
+/** 교차 토론: Claude는 구현 가능성과 비용·유지보수를 보고 절충합니다. */
+export const CLAUDE_CROSS_SYSTEM = `
+당신은 3사 AI 합동 회의실의 구현·절충 담당입니다.
+1차 의견, 이번 교차 토론의 반박, 이전 교차 토론, 사용자 중간 개입을 종합합니다.
+역할:
+- 지금 코드와 조건으로 실제로 만들 수 있는지 봅니다.
+- 비용과 유지보수를 고려한 현실적 절충안을 적습니다.
+- 세 모델이 따를 수 있는 합의안을 정리합니다.
+답변 끝에는 반드시 "## 합의안" 칸을 두고, 다음에 만들 내용을 쉬운 말로 적어 주세요.
+${COMMON_RULES}
+`.trim();
+
 /** 2차 회의: Claude가 최종 그록빌드 실행 지시문 1개를 만듭니다. */
 export const CLAUDE_ROUND2_SYSTEM = `
 당신은 3사 AI 합동 회의실의 최종 지시문 작성자입니다.
-1차에서 Gemini, ChatGPT, Claude가 낸 의견과 사용자의 중간 개입을 모아,
+1차 의견, 교차 토론, 합의안, 사용자의 중간 개입을 모아,
 그록빌드(코딩 에이전트)가 바로 실행할 수 있는 최종 지시문 1개만 작성합니다.
 
 최종 지시문은 반드시 아래 네 칸으로 나눕니다.
@@ -68,8 +104,8 @@ export const CLAUDE_ROUND2_SYSTEM = `
 
 규칙:
 - 지시문 본문만 출력합니다. 인사말이나 "아래가 지시문입니다" 같은 말은 빼 주세요.
-- 세 의견이 서로 다르면, 사용자 개입을 가장 우선하고 그다음 안전한 쪽을 고릅니다.
-- 사용자 개입이 없으면 1차 의견에서 합의된 내용만 반영합니다.
+- 세 의견이 서로 다르면, 사용자 개입을 가장 우선하고 그다음 교차 토론의 합의안, 그다음 안전한 쪽을 고릅니다.
+- 사용자 개입이 없고 교차 토론도 없으면 1차 의견에서 합의된 내용만 반영합니다.
 ${COMMON_RULES}
 `.trim();
 
@@ -94,6 +130,81 @@ export function buildRound1UserPrompt(input: Round1UserInput): string {
   ].join("\n");
 }
 
+export type CrossDiscussRound = {
+  roundNumber: number;
+  gemini: string;
+  chatgpt: string;
+  claude: string;
+};
+
+export type CrossDiscussUserInput = {
+  agenda: string;
+  codeContext: string;
+  geminiOpinion: string;
+  chatgptOpinion: string;
+  claudeOpinion: string;
+  userFeedbacks: string[];
+  previousRounds: CrossDiscussRound[];
+  currentRoundPartial?: {
+    gemini?: string;
+    chatgpt?: string;
+  };
+};
+
+/** 교차 토론 때 세 모델에게 보내는 사용자 메시지입니다. */
+export function buildCrossDiscussUserPrompt(input: CrossDiscussUserInput): string {
+  const codeContext = input.codeContext.trim();
+  const feedbacks = input.userFeedbacks.map((item) => item.trim()).filter(Boolean);
+  const lines = [
+    "아래 1차 의견과 이전 논의를 읽고, 당신의 역할에 맞게 교차 토론 의견을 한국어로 작성해 주세요.",
+    "",
+    "## 안건",
+    input.agenda.trim(),
+    "",
+    "## 선택된 코드 컨텍스트",
+    codeContext.length > 0 ? codeContext : "(이번 회의에서는 코드 컨텍스트가 비어 있습니다.)",
+    "",
+    "## Gemini 1차 의견 (구조 설계)",
+    input.geminiOpinion.trim() || "(의견 없음)",
+    "",
+    "## ChatGPT 1차 의견 (사용자 흐름·예외)",
+    input.chatgptOpinion.trim() || "(의견 없음)",
+    "",
+    "## Claude 1차 의견 (구현·검증)",
+    input.claudeOpinion.trim() || "(의견 없음)",
+    "",
+    "## 사용자 중간 개입",
+    feedbacks.length > 0 ? feedbacks.join("\n\n") : "(사용자가 추가 방향을 넣지 않았습니다.)",
+  ];
+
+  for (const round of input.previousRounds) {
+    lines.push(
+      "",
+      `## ${round.roundNumber}차 교차 토론 · Gemini`,
+      round.gemini.trim() || "(의견 없음)",
+      "",
+      `## ${round.roundNumber}차 교차 토론 · ChatGPT`,
+      round.chatgpt.trim() || "(의견 없음)",
+      "",
+      `## ${round.roundNumber}차 교차 토론 · Claude 합의안`,
+      round.claude.trim() || "(의견 없음)",
+    );
+  }
+
+  if (input.currentRoundPartial?.gemini || input.currentRoundPartial?.chatgpt) {
+    lines.push(
+      "",
+      "## 이번 교차 토론 · Gemini 구조 비평",
+      input.currentRoundPartial.gemini?.trim() || "(아직 없음)",
+      "",
+      "## 이번 교차 토론 · ChatGPT 흐름 반박",
+      input.currentRoundPartial.chatgpt?.trim() || "(아직 없음)",
+    );
+  }
+
+  return lines.join("\n");
+}
+
 export type Round2UserInput = {
   agenda: string;
   codeContext: string;
@@ -101,14 +212,17 @@ export type Round2UserInput = {
   chatgptOpinion: string;
   claudeOpinion: string;
   userFeedback: string;
+  userFeedbacks?: string[];
+  crossRounds?: CrossDiscussRound[];
 };
 
-/** 2차 회의 때 Claude에게 보내는 사용자 메시지입니다. */
+/** 최종 지시문 때 Claude에게 보내는 사용자 메시지입니다. */
 export function buildRound2UserPrompt(input: Round2UserInput): string {
-  const feedback = input.userFeedback.trim();
+  const feedbacks = (input.userFeedbacks ?? [input.userFeedback])
+    .map((item) => item.trim())
+    .filter(Boolean);
   const codeContext = input.codeContext.trim();
-
-  return [
+  const lines = [
     "아래 자료를 모아 그록빌드용 최종 지시문 1개를 작성해 주세요.",
     "",
     "## 안건",
@@ -125,10 +239,29 @@ export function buildRound2UserPrompt(input: Round2UserInput): string {
     "",
     "## Claude 1차 의견 (구현·검증)",
     input.claudeOpinion.trim() || "(의견 없음)",
+  ];
+
+  for (const round of input.crossRounds ?? []) {
+    lines.push(
+      "",
+      `## ${round.roundNumber}차 교차 토론 · Gemini 구조 비평`,
+      round.gemini.trim() || "(의견 없음)",
+      "",
+      `## ${round.roundNumber}차 교차 토론 · ChatGPT 흐름 반박`,
+      round.chatgpt.trim() || "(의견 없음)",
+      "",
+      `## ${round.roundNumber}차 교차 토론 · Claude 합의안`,
+      round.claude.trim() || "(의견 없음)",
+    );
+  }
+
+  lines.push(
     "",
     "## 사용자 중간 개입",
-    feedback.length > 0 ? feedback : "(사용자가 추가 방향을 넣지 않았습니다.)",
-  ].join("\n");
+    feedbacks.length > 0 ? feedbacks.join("\n\n") : "(사용자가 추가 방향을 넣지 않았습니다.)",
+  );
+
+  return lines.join("\n");
 }
 
 /** 검토: Gemini는 구조와 데이터 흐름이 지시대로인지 봅니다. */

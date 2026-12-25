@@ -8,6 +8,7 @@
 
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import type { Message, Project, Session } from "@/lib/db";
+import { groupCrossDiscussRounds } from "@/lib/cross-rounds";
 
 type MobileTab = "list" | "meet" | "tools";
 type OpinionTab = "gemini" | "chatgpt" | "claude";
@@ -116,6 +117,12 @@ const PROVIDER_LABEL: Record<OpinionTab, string> = {
   gemini: "Gemini · 구조 설계",
   chatgpt: "ChatGPT · 흐름·예외",
   claude: "Claude · 구현·검증",
+};
+
+const CROSS_PROVIDER_LABEL: Record<OpinionTab, string> = {
+  gemini: "Gemini · 구조 비평",
+  chatgpt: "ChatGPT · 흐름·반박",
+  claude: "Claude · 구현·절충",
 };
 
 const STATUS_LABEL: Record<Session["status"], string> = {
@@ -285,6 +292,13 @@ export default function MeetingRoomClient({
     chatgpt: latestMessage(messages, "round1", "chatgpt"),
     claude: latestMessage(messages, "round1", "claude"),
   };
+  const hasRound1Opinions = Boolean(
+    round1Opinions.gemini && round1Opinions.chatgpt && round1Opinions.claude,
+  );
+  const crossRounds = groupCrossDiscussRounds(messages);
+  const savedFeedbacks = messages.filter(
+    (item) => item.stage === "user_feedback" && item.role === "user",
+  );
   const savedFeedback = latestMessage(messages, "user_feedback", "user");
   const round2Message = latestMessage(messages, "round2", "claude");
   const finalPrompt = currentSession?.final_prompt || "";
@@ -730,6 +744,99 @@ export default function MeetingRoomClient({
     } catch (caught) {
       setError(
         caught instanceof Error ? caught.message : "항목을 지우지 못했습니다.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runCrossDiscuss() {
+    if (!selectedSessionId) {
+      setError("먼저 왼쪽에서 회의를 만들거나 골라 주세요.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      const response = await fetch(
+        `/api/sessions/${selectedSessionId}/cross-discuss`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ feedback }),
+        },
+      );
+      const data = (await response.json()) as SessionDetail & {
+        error?: string;
+        results?: Array<{ provider: string; ok: boolean; error?: string }>;
+      };
+      if (data.session) {
+        setCurrentSession(data.session);
+        setMessages(data.messages ?? []);
+        setFeedback("");
+        await refreshLists();
+        await loadUsage(data.session.id);
+      }
+      if (!response.ok) {
+        const detail =
+          data.results
+            ?.filter((item) => !item.ok && item.error)
+            .map((item) => `${item.provider}: ${item.error}`)
+            .join(" / ") || data.error;
+        throw new Error(detail || "교차 토론을 진행하지 못했습니다.");
+      }
+      setWorkspaceStep(2);
+      if (data.error) setError(data.error);
+    } catch (caught) {
+      setError(
+        caught instanceof Error
+          ? caught.message
+          : "교차 토론을 진행하지 못했습니다.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runFinalize() {
+    if (!selectedSessionId) {
+      setError("먼저 왼쪽에서 회의를 만들거나 골라 주세요.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      if (feedback.trim()) {
+        const saved = await fetch(`/api/sessions/${selectedSessionId}/discuss`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "user_feedback", feedback }),
+        });
+        if (!saved.ok) {
+          const savedData = (await saved.json()) as { error?: string };
+          throw new Error(savedData.error || "중간 개입을 저장하지 못했습니다.");
+        }
+      }
+      const response = await fetch(`/api/sessions/${selectedSessionId}/finalize`, {
+        method: "POST",
+      });
+      const data = (await response.json()) as SessionDetail & { error?: string };
+      if (data.session) {
+        setCurrentSession(data.session);
+        setMessages(data.messages ?? []);
+        setFeedback("");
+        await refreshLists();
+        await loadUsage(data.session.id);
+      }
+      if (!response.ok) {
+        throw new Error(data.error || "최종 지시문을 만들지 못했습니다.");
+      }
+      setWorkspaceStep(3);
+    } catch (caught) {
+      setError(
+        caught instanceof Error
+          ? caught.message
+          : "최종 지시문을 만들지 못했습니다.",
       );
     } finally {
       setBusy(false);
@@ -1401,6 +1508,90 @@ export default function MeetingRoomClient({
               );
             })}
           </div>
+          {hasRound1Opinions ? (
+            <button
+              type="button"
+              disabled={busy || !selectedSessionId}
+              onClick={() => void runCrossDiscuss()}
+              className={BTN_PRIMARY}
+            >
+              {busy ? "교차 토론 중..." : "서로 의견 읽고 교차 토론 시작"}
+            </button>
+          ) : null}
+          {crossRounds.map((round) => (
+            <div key={`cross-${round.roundNumber}`} className="grid gap-3">
+              <h3 className="text-sm font-semibold text-emerald-300">
+                {round.roundNumber}차 교차 토론
+              </h3>
+              <div className="grid gap-3 lg:grid-cols-3">
+                {(["gemini", "chatgpt", "claude"] as OpinionTab[]).map((provider) => {
+                  const opinion = round[provider];
+                  return (
+                    <article
+                      key={`${round.roundNumber}-${provider}`}
+                      className={`${CARD} border-emerald-500/30 p-4 ${
+                        opinionTab === provider ? "block" : "hidden lg:block"
+                      }`}
+                    >
+                      <h3 className="text-sm font-semibold">
+                        {CROSS_PROVIDER_LABEL[provider]}
+                      </h3>
+                      {opinion ? (
+                        <>
+                          <p className="mt-3 whitespace-pre-wrap text-sm leading-6 text-[#C9D1D9]">
+                            {opinion.content}
+                          </p>
+                          <p className="mt-3 text-xs text-[#8B949E]">
+                            입력 {opinion.input_tokens ?? "-"} · 출력 {opinion.output_tokens ?? "-"} 토큰
+                          </p>
+                        </>
+                      ) : (
+                        <p className="mt-3 text-sm text-[#8B949E]">아직 의견이 없습니다.</p>
+                      )}
+                      <div className="mt-4 grid gap-2">
+                        <label className="grid gap-1 text-xs text-[#8B949E]">
+                          중간 개입
+                          <textarea
+                            value={feedback}
+                            onChange={(event) => setFeedback(event.target.value)}
+                            rows={3}
+                            className={INPUT}
+                            placeholder="이 의견을 보고 고칠 방향을 적어 주세요."
+                          />
+                        </label>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={busy || !selectedSessionId}
+                            onClick={() => void runDiscuss("user_feedback")}
+                            className={BTN_GHOST}
+                          >
+                            중간 개입
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy || !selectedSessionId}
+                            onClick={() => void runCrossDiscuss()}
+                            className={BTN_PRIMARY}
+                          >
+                            추가 토론 계속
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy || !selectedSessionId}
+                            onClick={() => void runFinalize()}
+                            className={BTN_BLUE}
+                          >
+                            합의안으로 최종 지시문 생성
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
           <div className={`${CARD} grid gap-3 p-5`}>
             <label className="grid gap-2 text-sm">
               중간 개입
@@ -1409,10 +1600,18 @@ export default function MeetingRoomClient({
                 onChange={(event) => setFeedback(event.target.value)}
                 rows={4}
                 className={INPUT}
-                placeholder="1차 의견을 보고 고칠 방향을 적어 주세요."
+                placeholder="1차 의견이나 교차 토론을 보고 고칠 방향을 적어 주세요."
               />
             </label>
-            {savedFeedback ? (
+            {savedFeedbacks.length > 0 ? (
+              <div className="grid gap-1 text-xs text-[#8B949E]">
+                {savedFeedbacks.map((item, index) => (
+                  <p key={item.id}>
+                    저장된 중간 개입 {index + 1}: {item.content}
+                  </p>
+                ))}
+              </div>
+            ) : savedFeedback ? (
               <p className="text-xs text-[#8B949E]">저장된 중간 개입: {savedFeedback.content}</p>
             ) : null}
             <div className="flex flex-wrap gap-2">
@@ -1422,15 +1621,27 @@ export default function MeetingRoomClient({
                 onClick={() => void runDiscuss("user_feedback")}
                 className={BTN_GHOST}
               >
-                중간 개입 저장
+                중간 개입
               </button>
+              {crossRounds.length > 0 ? (
+                <button
+                  type="button"
+                  disabled={busy || !selectedSessionId}
+                  onClick={() => void runCrossDiscuss()}
+                  className={BTN_PRIMARY}
+                >
+                  추가 토론 계속
+                </button>
+              ) : null}
               <button
                 type="button"
                 disabled={busy || !selectedSessionId}
-                onClick={() => void runDiscuss("round2")}
+                onClick={() => void runFinalize()}
                 className={BTN_BLUE}
               >
-                최종 지시문 생성
+                {crossRounds.length > 0
+                  ? "합의안으로 최종 지시문 생성"
+                  : "최종 지시문 생성"}
               </button>
             </div>
           </div>
