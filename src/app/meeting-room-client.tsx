@@ -705,7 +705,7 @@ export default function MeetingRoomClient({
       setWorkDirNotice(
         data.project.work_dir
           ? "작업 폴더를 저장했습니다."
-          : "작업 폴더를 비웠습니다. 병합 뒤 로컬 반영은 건너뜁니다.",
+          : "작업 폴더를 비웠습니다. 로컬 반영은 건너뜁니다.",
       );
     } catch (caught) {
       const message =
@@ -1928,7 +1928,7 @@ export default function MeetingRoomClient({
               </button>
             </div>
             <p className="text-sm text-[#8B949E]">
-              [승인 및 반영]을 누르면 GitHub PR을 만들지 않고, 프로젝트 작업 폴더에 최종 지시문을 직접 적용합니다.
+              [승인 및 반영]을 누르면 프로젝트 작업 폴더에 최종 지시문을 직접 적용합니다.
               미저장 파일이 있으면 덮어쓰지 않고 멈춥니다.
             </p>
             {finalPrompt ? (

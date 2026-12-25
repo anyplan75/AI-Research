@@ -151,8 +151,45 @@ export function ensureSafetyRules(prompt: string): string {
   return `${text}\n\n${LOCAL_APPLY_SAFETY_RULES}`;
 }
 
+/** 안전 규칙 문구의 '스키마'는 빼고, 실제 스키마 변경만 봅니다. */
 function looksLikeSchemaChange(prompt: string): boolean {
-  return /스키마|schema|ALTER TABLE|CREATE TABLE|마이그레이션|migration/i.test(prompt);
+  const stripped = prompt
+    .split(LOCAL_APPLY_SAFETY_RULES)
+    .join("")
+    .replace(/스키마를 바꿔야 하면 반영 전에 DB 파일을 백업합니다\.?/g, "");
+  return /스키마|schema|ALTER TABLE|CREATE TABLE|마이그레이션|migration/i.test(stripped);
+}
+
+type ApplyPorts = {
+  backendPort: number;
+  frontendPort: number;
+};
+
+/** 기본은 8000·3000입니다. 시험 폴더만 .meeting-apply.json으로 다른 번호를 쓸 수 있습니다. */
+function readApplyPorts(workDir: string): ApplyPorts {
+  const defaults = { backendPort: 8000, frontendPort: 3000 };
+  const file = path.join(workDir, ".meeting-apply.json");
+  if (!fs.existsSync(file)) return defaults;
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as {
+      backendPort?: unknown;
+      frontendPort?: unknown;
+    };
+    const backendPort = Number(raw.backendPort);
+    const frontendPort = Number(raw.frontendPort);
+    return {
+      backendPort:
+        Number.isInteger(backendPort) && backendPort > 0 && backendPort < 65536
+          ? backendPort
+          : defaults.backendPort,
+      frontendPort:
+        Number.isInteger(frontendPort) && frontendPort > 0 && frontendPort < 65536
+          ? frontendPort
+          : defaults.frontendPort,
+    };
+  } catch {
+    return defaults;
+  }
 }
 
 function collectDbFiles(root: string): string[] {
@@ -303,16 +340,29 @@ function startDetached(command: string, args: string[], cwd: string, extraEnv?: 
   child.unref();
 }
 
-async function waitForUrl(url: string, timeoutMs: number): Promise<boolean> {
+function portOwnedByWorkDir(port: number, workDir: string): boolean {
+  return listPidsOnPort(port).some((pid) => {
+    const cwd = pidCwd(pid);
+    return Boolean(cwd && isInside(workDir, cwd));
+  });
+}
+
+/** 이 작업 폴더 서버가 2xx로 답할 때만 정상으로 봅니다. 다른 프로젝트 응답은 쓰지 않습니다. */
+async function waitForOwnedUrl(
+  url: string,
+  port: number,
+  workDir: string,
+  timeoutMs: number,
+): Promise<boolean> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    try {
-      const response = await fetch(url, { cache: "no-store" });
-      if (response.ok || (response.status >= 200 && response.status < 500)) {
-        return true;
+    if (portOwnedByWorkDir(port, workDir)) {
+      try {
+        const response = await fetch(url, { cache: "no-store" });
+        if (response.ok) return true;
+      } catch {
+        // 아직 안 켜졌으면 다시 봅니다.
       }
-    } catch {
-      // 아직 안 켜졌으면 다시 봅니다.
     }
     await new Promise((resolve) => setTimeout(resolve, 700));
   }
@@ -324,6 +374,7 @@ async function verifyAndRestart(workDir: string, log: string[]): Promise<void> {
   const frontendDir = path.join(workDir, "frontend");
   const hasBackend = fs.existsSync(path.join(backendDir, "app", "main.py"));
   const hasFrontend = fs.existsSync(path.join(frontendDir, "package.json"));
+  const ports = readApplyPorts(workDir);
 
   if (hasFrontend) {
     log.push("화면 쪽 빌드를 확인합니다.");
@@ -337,32 +388,57 @@ async function verifyAndRestart(workDir: string, log: string[]): Promise<void> {
   }
 
   if (hasBackend) {
-    log.push("백엔드 8000번을 다시 켭니다.");
-    await stopProjectPort(8000, workDir);
+    log.push(`백엔드 ${ports.backendPort}번을 다시 켭니다.`);
+    await stopProjectPort(ports.backendPort, workDir);
     const venvPython = path.join(backendDir, ".venv", "bin", "python");
     const python = fs.existsSync(venvPython) ? venvPython : "python3";
     startDetached(
       python,
-      ["-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"],
+      [
+        "-m",
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        String(ports.backendPort),
+      ],
       backendDir,
       { ...process.env, PYTHONPATH: backendDir },
     );
-    const backendOk = await waitForUrl("http://127.0.0.1:8000/api/health", 25_000);
+    const backendOk = await waitForOwnedUrl(
+      `http://127.0.0.1:${ports.backendPort}/api/health`,
+      ports.backendPort,
+      workDir,
+      25_000,
+    );
     if (!backendOk) {
-      throw new Error("백엔드 8000번이 정상 응답하지 않습니다.");
+      throw new Error(
+        `백엔드 ${ports.backendPort}번이 이 작업 폴더 서버로 정상 응답하지 않습니다.`,
+      );
     }
-    log.push("백엔드 8000번이 응답합니다.");
+    log.push(`백엔드 ${ports.backendPort}번이 응답합니다.`);
   }
 
   if (hasFrontend) {
-    log.push("화면 3000번을 다시 켭니다.");
-    await stopProjectPort(3000, workDir);
-    startDetached("npm", ["run", "dev"], frontendDir);
-    const frontOk = await waitForUrl("http://127.0.0.1:3000/", 35_000);
+    log.push(`화면 ${ports.frontendPort}번을 다시 켭니다.`);
+    await stopProjectPort(ports.frontendPort, workDir);
+    startDetached("npm", ["run", "dev"], frontendDir, {
+      ...process.env,
+      PORT: String(ports.frontendPort),
+    });
+    const frontOk = await waitForOwnedUrl(
+      `http://127.0.0.1:${ports.frontendPort}/`,
+      ports.frontendPort,
+      workDir,
+      35_000,
+    );
     if (!frontOk) {
-      throw new Error("화면 3000번이 정상 응답하지 않습니다.");
+      throw new Error(
+        `화면 ${ports.frontendPort}번이 이 작업 폴더 서버로 정상 응답하지 않습니다.`,
+      );
     }
-    log.push("화면 3000번이 응답합니다.");
+    log.push(`화면 ${ports.frontendPort}번이 응답합니다.`);
   }
 }
 
@@ -505,8 +581,9 @@ async function executeLocalApply(runId: number): Promise<void> {
     const safety = await makeSafetyPoint(session.id, project.id, workDir);
     logs.push(`직전 안전 지점을 만들었습니다. 태그 ${safety.tag}`);
 
-    const prompt = ensureSafetyRules(session.final_prompt ?? "");
-    if (looksLikeSchemaChange(prompt)) {
+    const originalPrompt = session.final_prompt ?? "";
+    const prompt = ensureSafetyRules(originalPrompt);
+    if (looksLikeSchemaChange(originalPrompt)) {
       const copied = backupDbFiles(workDir, session.id);
       logs.push(
         copied.length > 0
@@ -547,6 +624,16 @@ async function executeLocalApply(runId: number): Promise<void> {
         const record = await rollbackToSafety(session.id);
         rollbackNote = `직전 안전 지점(${record.tag})으로 되돌렸습니다.`;
         logs.push(rollbackNote);
+        try {
+          await verifyAndRestart(record.workDir, logs);
+          logs.push("되돌린 뒤 서버를 다시 확인했습니다.");
+        } catch (restartError) {
+          const restartMessage =
+            restartError instanceof Error
+              ? restartError.message
+              : "서버를 다시 켜지 못했습니다.";
+          logs.push(`파일은 되돌렸지만 서버 확인은 다시 하지 못했습니다. ${restartMessage}`);
+        }
       } catch (rollbackError) {
         const rollbackMessage =
           rollbackError instanceof Error
@@ -578,6 +665,17 @@ export async function rollbackLocalApply(sessionId: number): Promise<{
     throw new Error("반영이 진행 중일 때는 되돌릴 수 없습니다.");
   }
   const record = await rollbackToSafety(sessionId);
+  const logs: string[] = [];
+  try {
+    await verifyAndRestart(record.workDir, logs);
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "서버를 다시 켜지 못했습니다.";
+    updateSession(sessionId, { status: "prompt_ready" });
+    throw new Error(
+      `파일은 직전 상태(${record.tag})로 되돌렸지만, 서버를 다시 켜지 못했습니다. ${message}`,
+    );
+  }
   updateSession(sessionId, { status: "prompt_ready" });
   return {
     ok: true,
