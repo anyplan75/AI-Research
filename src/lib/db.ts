@@ -353,6 +353,42 @@ export function createMessage(input: NewMessageInput): Message {
   return created;
 }
 
+export type TokenUsageRow = {
+  role: MessageRole;
+  input_tokens: number;
+  output_tokens: number;
+};
+
+/** AI 메시지의 토큰을 모델별로 합칩니다. sessionId가 있으면 그 회의만 봅니다. */
+export function sumTokenUsage(options?: {
+  sessionId?: number;
+  fromIso?: string;
+}): TokenUsageRow[] {
+  const db = getDb();
+  const clauses = [`role IN ('gemini', 'chatgpt', 'claude')`];
+  const params: Array<string | number> = [];
+
+  if (typeof options?.sessionId === "number") {
+    clauses.push("session_id = ?");
+    params.push(options.sessionId);
+  }
+  if (options?.fromIso) {
+    clauses.push("created_at >= ?");
+    params.push(options.fromIso);
+  }
+
+  return db
+    .prepare(
+      `SELECT role,
+              COALESCE(SUM(input_tokens), 0) AS input_tokens,
+              COALESCE(SUM(output_tokens), 0) AS output_tokens
+       FROM messages
+       WHERE ${clauses.join(" AND ")}
+       GROUP BY role`,
+    )
+    .all(...params) as TokenUsageRow[];
+}
+
 /** 같은 단계·같은 역할의 가장 최근 메시지를 찾습니다. */
 export function findLatestMessage(
   messages: Message[],

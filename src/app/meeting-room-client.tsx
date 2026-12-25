@@ -44,6 +44,29 @@ type ScreenshotItem = {
   dataBase64: string;
 };
 
+type ProviderUsage = {
+  provider: "gemini" | "chatgpt" | "claude";
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedUsd: number;
+};
+
+type UsageReport = {
+  session: { items: ProviderUsage[]; totalUsd: number };
+  month: { items: ProviderUsage[]; totalUsd: number };
+};
+
+const PROVIDER_SHORT: Record<ProviderUsage["provider"], string> = {
+  gemini: "Gemini",
+  chatgpt: "ChatGPT",
+  claude: "Claude",
+};
+
+function formatUsd(value: number): string {
+  return `$${value.toFixed(4)}`;
+}
+
 const PROVIDER_LABEL: Record<OpinionTab, string> = {
   gemini: "Gemini · 구조 설계",
   chatgpt: "ChatGPT · 흐름·예외",
@@ -108,6 +131,7 @@ export default function MeetingRoomClient({
   const [diffSummary, setDiffSummary] = useState("");
   const [errorLog, setErrorLog] = useState("");
   const [screenshots, setScreenshots] = useState<ScreenshotItem[]>([]);
+  const [usage, setUsage] = useState<UsageReport | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -143,6 +167,15 @@ export default function MeetingRoomClient({
   const selectedProject =
     projects.find((item) => item.id === selectedProjectId) ?? null;
 
+  // 처음 열 때 이번 달 누적 비용을 읽습니다.
+  useEffect(() => {
+    void loadUsage(initialSessions[0]?.id ?? null).catch(() => {
+      // 사용량 표시는 실패해도 회의 화면은 그대로 둡니다.
+    });
+    // 첫 화면에서 한 번만 읽습니다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // 프로젝트를 고르면 마지막 동기화 시각과 파일 목록을 다시 읽습니다.
   useEffect(() => {
     if (!selectedProjectId) return;
@@ -165,6 +198,16 @@ export default function MeetingRoomClient({
   function showToast(text: string) {
     setToast(text);
     window.setTimeout(() => setToast(null), 2200);
+  }
+
+  async function loadUsage(sessionId: number | null) {
+    const query = sessionId ? `?sessionId=${sessionId}` : "";
+    const response = await fetch(`/api/usage${query}`);
+    const data = (await response.json()) as UsageReport & { error?: string };
+    if (!response.ok) {
+      throw new Error(data.error || "사용량을 읽지 못했습니다.");
+    }
+    setUsage({ session: data.session, month: data.month });
   }
 
   async function refreshLists() {
@@ -216,6 +259,7 @@ export default function MeetingRoomClient({
         : "",
     );
     setFeedback(savedNote?.content ?? "");
+    await loadUsage(data.session.id);
   }
 
   async function handleCreateProject(event: FormEvent<HTMLFormElement>) {
@@ -318,6 +362,7 @@ export default function MeetingRoomClient({
         setCurrentSession(data.session);
         setMessages(data.messages ?? []);
         await refreshLists();
+        await loadUsage(data.session.id);
       }
 
       if (!response.ok) {
@@ -516,6 +561,7 @@ export default function MeetingRoomClient({
         setCurrentSession(data.session);
         setMessages(data.messages ?? []);
         await refreshLists();
+        await loadUsage(data.session.id);
       }
       if (!response.ok) {
         const detail =
@@ -1020,6 +1066,50 @@ export default function MeetingRoomClient({
           <p className="mt-2 text-sm text-zinc-500">
             최종 지시문이 준비되면 여기에서 다시 볼 수 있습니다.
           </p>
+        )}
+      </article>
+
+      <article className="rounded-xl border border-zinc-200 bg-white p-3">
+        <h3 className="text-sm font-semibold">이번 회의 사용량·예상 비용</h3>
+        {usage ? (
+          <ul className="mt-2 space-y-1 text-xs text-zinc-700">
+            {usage.session.items.map((item) => (
+              <li key={`session-${item.provider}`}>
+                <p>
+                  {PROVIDER_SHORT[item.provider]} ({item.model})
+                </p>
+                <p>
+                  입력 {item.inputTokens} · 출력 {item.outputTokens} ·{" "}
+                  {formatUsd(item.estimatedUsd)}
+                </p>
+              </li>
+            ))}
+            <li className="font-medium">합계 {formatUsd(usage.session.totalUsd)}</li>
+          </ul>
+        ) : (
+          <p className="mt-2 text-xs text-zinc-500">사용량을 아직 읽지 못했습니다.</p>
+        )}
+      </article>
+
+      <article className="rounded-xl border border-zinc-200 bg-white p-3">
+        <h3 className="text-sm font-semibold">이번 달 누적 예상 비용</h3>
+        {usage ? (
+          <ul className="mt-2 space-y-1 text-xs text-zinc-700">
+            {usage.month.items.map((item) => (
+              <li key={`month-${item.provider}`}>
+                <p>
+                  {PROVIDER_SHORT[item.provider]} ({item.model})
+                </p>
+                <p>
+                  입력 {item.inputTokens} · 출력 {item.outputTokens} ·{" "}
+                  {formatUsd(item.estimatedUsd)}
+                </p>
+              </li>
+            ))}
+            <li className="font-medium">합계 {formatUsd(usage.month.totalUsd)}</li>
+          </ul>
+        ) : (
+          <p className="mt-2 text-xs text-zinc-500">이번 달 사용량을 아직 읽지 못했습니다.</p>
         )}
       </article>
     </section>
