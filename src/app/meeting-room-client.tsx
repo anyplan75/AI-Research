@@ -271,6 +271,7 @@ export default function MeetingRoomClient({
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
+  const [grokStarting, setGrokStarting] = useState(false);
   const [health, setHealth] = useState<AiHealthReport | null>(null);
   const [workStatus, setWorkStatus] = useState<{
     kind: WorkStatusKind;
@@ -517,6 +518,7 @@ export default function MeetingRoomClient({
     setError(null);
     setGrokNotice(null);
     setMergeNotice(null);
+    setGrokStarting(true);
     showWorking("그록빌드 실행 중");
     try {
       const response = await fetch(`/api/sessions/${selectedSessionId}/run-grok`, {
@@ -547,6 +549,8 @@ export default function MeetingRoomClient({
         caught instanceof Error ? caught.message : "그록빌드를 시작하지 못했습니다.";
       setError(message);
       showFailed(message);
+    } finally {
+      setGrokStarting(false);
     }
   }
 
@@ -1783,20 +1787,20 @@ export default function MeetingRoomClient({
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              disabled={!finalPrompt || currentSession?.status === "running"}
+              disabled={!finalPrompt || grokStarting || currentSession?.status === "running"}
               onClick={() => void handleRunGrok()}
               className={BTN_PRIMARY}
             >
-              {currentSession?.status === "running" ? "그록빌드 실행 중" : "그록빌드 실행"}
+              {grokStarting || currentSession?.status === "running" ? "그록빌드 실행 중" : "그록빌드 실행"}
             </button>
             {canRetryNow && (grokView?.run?.status === "failed" || grokView?.run?.status === "halted" || reviewFinished) ? (
               <button
                 type="button"
-                disabled={currentSession?.status === "running"}
+                disabled={grokStarting || currentSession?.status === "running"}
                 onClick={() => void handleRunGrok()}
                 className="rounded-xl bg-amber-500 px-4 py-2 text-sm font-medium text-[#0F1117] disabled:opacity-50"
               >
-                재수정 실행
+                {grokStarting || currentSession?.status === "running" ? "그록빌드 실행 중" : "재수정 실행"}
               </button>
             ) : null}
             {grokView?.prUrl ? (
@@ -1894,11 +1898,11 @@ export default function MeetingRoomClient({
             {canRetryNow ? (
               <button
                 type="button"
-                disabled={currentSession?.status === "running"}
+                disabled={grokStarting || currentSession?.status === "running"}
                 onClick={() => void handleRunGrok()}
                 className="rounded-xl bg-amber-500 px-4 py-2 text-sm font-medium text-[#0F1117] disabled:opacity-50"
               >
-                재수정 실행
+                {grokStarting || currentSession?.status === "running" ? "그록빌드 실행 중" : "재수정 실행"}
               </button>
             ) : null}
             {grokView?.prUrl ? (
