@@ -62,6 +62,7 @@ function clipLog(text: string): string {
     .replace(/ghp_[A-Za-z0-9]+/g, "[숨김]")
     .replace(/github_pat_[A-Za-z0-9_]+/g, "[숨김]")
     .replace(/x-access-token:[^@\s]+/gi, "x-access-token:[숨김]")
+    .replace(/AUTHORIZATION:\s*(?:bearer|basic)\s+\S+/gi, "AUTHORIZATION: [숨김]")
     .replace(/sk-[A-Za-z0-9_-]+/g, "[숨김]")
     .replace(/AIza[A-Za-z0-9_-]+/g, "[숨김]");
   if (masked.length <= LOG_LIMIT) return masked;
