@@ -10,7 +10,9 @@ import Database from "better-sqlite3";
 
 /** DB 파일이 들어갈 폴더와 파일 경로 */
 const DATA_DIR = path.join(process.cwd(), "data");
-const DB_PATH = path.join(DATA_DIR, "meeting-room.db");
+const DB_PATH = process.env.MEETING_ROOM_DB_PATH
+  ? path.resolve(process.env.MEETING_ROOM_DB_PATH)
+  : path.join(DATA_DIR, "meeting-room.db");
 
 /** 프로젝트 한 줄의 모양 */
 export type Project = {

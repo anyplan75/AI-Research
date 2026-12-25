@@ -23,6 +23,15 @@ export type AiCallResult = {
   inputTokens: number | null;
   outputTokens: number | null;
   error?: string;
+  /** 사용자가 중지했거나 신호가 끊긴 경우 */
+  cancelled?: boolean;
+  /** max_tokens에 걸려 출력이 잘린 경우 */
+  truncated?: boolean;
+};
+
+export type AiCallOptions = {
+  signal?: AbortSignal;
+  maxOutputTokens?: number;
 };
 
 /** 검토 때 함께 보내는 스크린샷입니다. */
@@ -38,6 +47,30 @@ function safeErrorMessage(error: unknown): string {
     .replace(/sk-[A-Za-z0-9_-]+/g, "[숨김]")
     .replace(/AIza[A-Za-z0-9_-]+/g, "[숨김]")
     .slice(0, 300);
+}
+
+function wasCancelled(signal?: AbortSignal): boolean {
+  return Boolean(signal?.aborted);
+}
+
+function rateLimitMessage(provider: AiProvider, error: unknown): string | null {
+  const raw = error instanceof Error ? error.message : String(error);
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes("429") ||
+    lower.includes("rate limit") ||
+    lower.includes("quota") ||
+    lower.includes("resource exhausted")
+  ) {
+    const label =
+      provider === "gemini"
+        ? "Gemini"
+        : provider === "chatgpt"
+          ? "ChatGPT"
+          : "Claude";
+    return `${label} 사용 한도를 넘었습니다. 한도를 확인한 뒤 다시 시도해 주세요.`;
+  }
+  return null;
 }
 
 function readEnvKey(name: string): string | null {
@@ -62,9 +95,24 @@ async function callGemini(
   systemPrompt: string,
   userPrompt: string,
   images: AiImageAttachment[] = [],
+  options: AiCallOptions = {},
 ): Promise<AiCallResult> {
   const apiKey = readEnvKey(AI_ENV_KEYS.gemini);
   if (!apiKey) return missingKeyResult("gemini");
+  if (wasCancelled(options.signal)) {
+    return {
+      provider: "gemini",
+      ok: false,
+      model: AI_MODELS.gemini,
+      text: "",
+      inputTokens: null,
+      outputTokens: null,
+      cancelled: true,
+      error: "호출이 중지되었습니다.",
+    };
+  }
+
+  const maxTokens = options.maxOutputTokens ?? DISCUSSION_MAX_OUTPUT_TOKENS;
 
   try {
     const ai = new GoogleGenAI({ apiKey });
@@ -91,7 +139,8 @@ async function callGemini(
       contents,
       config: {
         systemInstruction: systemPrompt,
-        maxOutputTokens: DISCUSSION_MAX_OUTPUT_TOKENS,
+        maxOutputTokens: maxTokens,
+        abortSignal: options.signal,
       },
     });
 
@@ -117,6 +166,18 @@ async function callGemini(
       outputTokens: response.usageMetadata?.candidatesTokenCount ?? null,
     };
   } catch (error) {
+    if (wasCancelled(options.signal)) {
+      return {
+        provider: "gemini",
+        ok: false,
+        model: AI_MODELS.gemini,
+        text: "",
+        inputTokens: null,
+        outputTokens: null,
+        cancelled: true,
+        error: "호출이 중지되었습니다.",
+      };
+    }
     return {
       provider: "gemini",
       ok: false,
@@ -124,7 +185,7 @@ async function callGemini(
       text: "",
       inputTokens: null,
       outputTokens: null,
-      error: safeErrorMessage(error),
+      error: rateLimitMessage("gemini", error) ?? safeErrorMessage(error),
     };
   }
 }
@@ -133,9 +194,24 @@ async function callChatgpt(
   systemPrompt: string,
   userPrompt: string,
   images: AiImageAttachment[] = [],
+  options: AiCallOptions = {},
 ): Promise<AiCallResult> {
   const apiKey = readEnvKey(AI_ENV_KEYS.chatgpt);
   if (!apiKey) return missingKeyResult("chatgpt");
+  if (wasCancelled(options.signal)) {
+    return {
+      provider: "chatgpt",
+      ok: false,
+      model: AI_MODELS.chatgpt,
+      text: "",
+      inputTokens: null,
+      outputTokens: null,
+      cancelled: true,
+      error: "호출이 중지되었습니다.",
+    };
+  }
+
+  const maxTokens = options.maxOutputTokens ?? DISCUSSION_MAX_OUTPUT_TOKENS;
 
   try {
     const client = new OpenAI({ apiKey });
@@ -155,12 +231,15 @@ async function callChatgpt(
               ],
             },
           ];
-    const response = await client.responses.create({
-      model: AI_MODELS.chatgpt,
-      instructions: systemPrompt,
-      input,
-      max_output_tokens: DISCUSSION_MAX_OUTPUT_TOKENS,
-    });
+    const response = await client.responses.create(
+      {
+        model: AI_MODELS.chatgpt,
+        instructions: systemPrompt,
+        input,
+        max_output_tokens: maxTokens,
+      },
+      options.signal ? { signal: options.signal } : undefined,
+    );
 
     const text = (response.output_text ?? "").trim();
     if (!text) {
@@ -184,6 +263,18 @@ async function callChatgpt(
       outputTokens: response.usage?.output_tokens ?? null,
     };
   } catch (error) {
+    if (wasCancelled(options.signal)) {
+      return {
+        provider: "chatgpt",
+        ok: false,
+        model: AI_MODELS.chatgpt,
+        text: "",
+        inputTokens: null,
+        outputTokens: null,
+        cancelled: true,
+        error: "호출이 중지되었습니다.",
+      };
+    }
     return {
       provider: "chatgpt",
       ok: false,
@@ -191,7 +282,7 @@ async function callChatgpt(
       text: "",
       inputTokens: null,
       outputTokens: null,
-      error: safeErrorMessage(error),
+      error: rateLimitMessage("chatgpt", error) ?? safeErrorMessage(error),
     };
   }
 }
@@ -200,9 +291,24 @@ async function callClaude(
   systemPrompt: string,
   userPrompt: string,
   images: AiImageAttachment[] = [],
+  options: AiCallOptions = {},
 ): Promise<AiCallResult> {
   const apiKey = readEnvKey(AI_ENV_KEYS.claude);
   if (!apiKey) return missingKeyResult("claude");
+  if (wasCancelled(options.signal)) {
+    return {
+      provider: "claude",
+      ok: false,
+      model: AI_MODELS.claude,
+      text: "",
+      inputTokens: null,
+      outputTokens: null,
+      cancelled: true,
+      error: "호출이 중지되었습니다.",
+    };
+  }
+
+  const maxTokens = options.maxOutputTokens ?? DISCUSSION_MAX_OUTPUT_TOKENS;
 
   try {
     const client = new Anthropic({ apiKey });
@@ -224,12 +330,18 @@ async function callClaude(
               },
             })),
           ];
-    const response = await client.messages.create({
-      model: AI_MODELS.claude,
-      max_tokens: DISCUSSION_MAX_OUTPUT_TOKENS,
-      system: systemPrompt,
-      messages: [{ role: "user", content }],
-    });
+    const response = await client.messages.create(
+      {
+        model: AI_MODELS.claude,
+        max_tokens: maxTokens,
+        system: systemPrompt,
+        messages: [{ role: "user", content }],
+      },
+      options.signal ? { signal: options.signal } : undefined,
+    );
+
+    const stopReason = response.stop_reason;
+    const truncated = stopReason === "max_tokens";
 
     const text = response.content
       .filter((block) => block.type === "text")
@@ -256,8 +368,21 @@ async function callClaude(
       text,
       inputTokens: response.usage.input_tokens ?? null,
       outputTokens: response.usage.output_tokens ?? null,
+      truncated,
     };
   } catch (error) {
+    if (wasCancelled(options.signal)) {
+      return {
+        provider: "claude",
+        ok: false,
+        model: AI_MODELS.claude,
+        text: "",
+        inputTokens: null,
+        outputTokens: null,
+        cancelled: true,
+        error: "호출이 중지되었습니다.",
+      };
+    }
     return {
       provider: "claude",
       ok: false,
@@ -265,7 +390,7 @@ async function callClaude(
       text: "",
       inputTokens: null,
       outputTokens: null,
-      error: safeErrorMessage(error),
+      error: rateLimitMessage("claude", error) ?? safeErrorMessage(error),
     };
   }
 }
@@ -276,10 +401,37 @@ export async function callAiProvider(
   systemPrompt: string,
   userPrompt: string,
   images: AiImageAttachment[] = [],
+  options: AiCallOptions = {},
 ): Promise<AiCallResult> {
-  if (provider === "gemini") return callGemini(systemPrompt, userPrompt, images);
-  if (provider === "chatgpt") return callChatgpt(systemPrompt, userPrompt, images);
-  return callClaude(systemPrompt, userPrompt, images);
+  if (provider === "gemini") return callGemini(systemPrompt, userPrompt, images, options);
+  if (provider === "chatgpt") return callChatgpt(systemPrompt, userPrompt, images, options);
+  return callClaude(systemPrompt, userPrompt, images, options);
+}
+
+/** 1차 회의: 지정한 모델만 동시에 호출합니다. */
+export async function callProvidersRound1(input: {
+  geminiSystem: string;
+  chatgptSystem: string;
+  claudeSystem: string;
+  userPrompt: string;
+  providers?: AiProvider[];
+  options?: AiCallOptions;
+}): Promise<AiCallResult[]> {
+  const targets = input.providers ?? (["gemini", "chatgpt", "claude"] as AiProvider[]);
+  const options = input.options ?? {};
+  const jobs: Promise<AiCallResult>[] = [];
+
+  if (targets.includes("gemini")) {
+    jobs.push(callGemini(input.geminiSystem, input.userPrompt, [], options));
+  }
+  if (targets.includes("chatgpt")) {
+    jobs.push(callChatgpt(input.chatgptSystem, input.userPrompt, [], options));
+  }
+  if (targets.includes("claude")) {
+    jobs.push(callClaude(input.claudeSystem, input.userPrompt, [], options));
+  }
+
+  return Promise.all(jobs);
 }
 
 /** 1차 회의: 세 모델을 동시에 호출합니다. */
@@ -288,12 +440,9 @@ export async function callAllProvidersRound1(input: {
   chatgptSystem: string;
   claudeSystem: string;
   userPrompt: string;
+  options?: AiCallOptions;
 }): Promise<AiCallResult[]> {
-  return Promise.all([
-    callGemini(input.geminiSystem, input.userPrompt),
-    callChatgpt(input.chatgptSystem, input.userPrompt),
-    callClaude(input.claudeSystem, input.userPrompt),
-  ]);
+  return callProvidersRound1({ ...input, providers: ["gemini", "chatgpt", "claude"] });
 }
 
 /** 합동 검토: 세 모델에 글과 스크린샷을 동시에 보냅니다. */
@@ -303,11 +452,21 @@ export async function callAllProvidersReview(input: {
   claudeSystem: string;
   userPrompt: string;
   images?: AiImageAttachment[];
+  options?: AiCallOptions;
+  providers?: AiProvider[];
 }): Promise<AiCallResult[]> {
   const images = input.images ?? [];
-  return Promise.all([
-    callGemini(input.geminiSystem, input.userPrompt, images),
-    callChatgpt(input.chatgptSystem, input.userPrompt, images),
-    callClaude(input.claudeSystem, input.userPrompt, images),
-  ]);
+  const targets = input.providers ?? (["gemini", "chatgpt", "claude"] as AiProvider[]);
+  const options = input.options ?? {};
+  const jobs: Promise<AiCallResult>[] = [];
+  if (targets.includes("gemini")) {
+    jobs.push(callGemini(input.geminiSystem, input.userPrompt, images, options));
+  }
+  if (targets.includes("chatgpt")) {
+    jobs.push(callChatgpt(input.chatgptSystem, input.userPrompt, images, options));
+  }
+  if (targets.includes("claude")) {
+    jobs.push(callClaude(input.claudeSystem, input.userPrompt, images, options));
+  }
+  return Promise.all(jobs);
 }

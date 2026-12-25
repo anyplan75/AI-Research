@@ -8,6 +8,11 @@
 
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import type { Message, Project, Session } from "@/lib/db";
+import { TRUNCATION_NOTICE } from "@/lib/meeting-ui-constants";
+import {
+  opinionStatusLabel,
+  parseAiMessageContent,
+} from "@/lib/message-meta";
 
 type MobileTab = "list" | "meet" | "tools";
 type OpinionTab = "gemini" | "chatgpt" | "claude";
@@ -178,6 +183,32 @@ function latestMessage(
   return null;
 }
 
+function latestAgendaId(messages: Message[]): number {
+  let id = 0;
+  for (const item of messages) {
+    if (item.stage === "round1" && item.role === "user") id = item.id;
+  }
+  return id;
+}
+
+/** 이번 안건 이후의 1차 의견만 봅니다. */
+function latestRound1Opinion(
+  messages: Message[],
+  role: Message["role"],
+): Message | null {
+  const agendaId = latestAgendaId(messages);
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const item = messages[index];
+    if (item.id <= agendaId) continue;
+    if (item.stage === "round1" && item.role === role) return item;
+  }
+  return null;
+}
+
+function displayMessageContent(content: string): string {
+  return parseAiMessageContent(content).visible;
+}
+
 /** 저장된 회의 내용으로 지금 보여 줄 단계를 고릅니다. */
 function inferStep(session: Session | null, messages: Message[]): WorkspaceStep {
   if (!session) return 1;
@@ -255,6 +286,14 @@ export default function MeetingRoomClient({
   const [grokNotice, setGrokNotice] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
+  const [includeProjectOverview, setIncludeProjectOverview] = useState(true);
+  const [useDeepPrompt, setUseDeepPrompt] = useState(false);
+  const [discussRun, setDiscussRun] = useState<{
+    kind: string;
+    providers: Record<string, string>;
+    stopped: boolean;
+  } | null>(null);
+  const [saveWarning, setSaveWarning] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
@@ -276,10 +315,16 @@ export default function MeetingRoomClient({
     );
 
   const round1Opinions = {
-    gemini: latestMessage(messages, "round1", "gemini"),
-    chatgpt: latestMessage(messages, "round1", "chatgpt"),
-    claude: latestMessage(messages, "round1", "claude"),
+    gemini: latestRound1Opinion(messages, "gemini"),
+    chatgpt: latestRound1Opinion(messages, "chatgpt"),
+    claude: latestRound1Opinion(messages, "claude"),
   };
+  const hasRound1Attempt = Boolean(
+    latestMessage(messages, "round1", "user") ||
+      round1Opinions.gemini ||
+      round1Opinions.chatgpt ||
+      round1Opinions.claude,
+  );
   const savedFeedback = latestMessage(messages, "user_feedback", "user");
   const round2Message = latestMessage(messages, "round2", "claude");
   const finalPrompt = currentSession?.final_prompt || "";
@@ -311,6 +356,44 @@ export default function MeetingRoomClient({
     void loadTree(selectedProjectId);
     void loadProjectContext(selectedProjectId);
   }, [selectedProjectId]);
+
+  useEffect(() => {
+    if (!busy || !selectedSessionId) {
+      setDiscussRun(null);
+      return;
+    }
+    let alive = true;
+    const tick = async () => {
+      try {
+        const response = await fetch(
+          `/api/sessions/${selectedSessionId}/discuss/status`,
+        );
+        const data = (await response.json()) as {
+          run?: {
+            kind: string;
+            stopped: boolean;
+            providers: Record<string, string>;
+          } | null;
+        };
+        if (!alive) return;
+        if (data.run) {
+          setDiscussRun({
+            kind: data.run.kind,
+            providers: data.run.providers,
+            stopped: data.run.stopped,
+          });
+        }
+      } catch {
+        // 다음 주기에 다시 봅니다.
+      }
+    };
+    void tick();
+    const timer = window.setInterval(() => void tick(), 1500);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [busy, selectedSessionId]);
 
   useEffect(() => {
     if (!selectedSessionId) return;
@@ -644,14 +727,51 @@ export default function MeetingRoomClient({
     }
   }
 
-  async function runDiscuss(action: "round1" | "user_feedback" | "round2") {
+  type DiscussAction =
+    | "round1"
+    | "retry_round1"
+    | "user_feedback"
+    | "simple_summary"
+    | "round2"
+    | "stop";
+
+  async function runDiscuss(action: DiscussAction) {
     if (!selectedSessionId) {
       setError("먼저 왼쪽에서 회의를 만들거나 골라 주세요.");
       return;
     }
+    if (action === "stop") {
+      const response = await fetch(`/api/sessions/${selectedSessionId}/discuss`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "stop" }),
+      });
+      const data = (await response.json()) as { message?: string };
+      if (data.message) showToast(data.message);
+      return;
+    }
     setError(null);
+    setSaveWarning(null);
     setBusy(true);
     try {
+      if (action === "round1") {
+        const pre = await fetch(`/api/sessions/${selectedSessionId}/discuss`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "preflight",
+            preflightAction: "round1",
+            agenda,
+            codeContext,
+            includeProjectOverview,
+          }),
+        });
+        const preData = (await pre.json()) as { preflight?: { notes?: string[] } };
+        if (preData.preflight?.notes?.length) {
+          showToast(preData.preflight.notes.join(" "));
+        }
+      }
+
       const response = await fetch(`/api/sessions/${selectedSessionId}/discuss`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -660,10 +780,15 @@ export default function MeetingRoomClient({
           agenda,
           codeContext,
           feedback,
+          includeProjectOverview,
         }),
       });
       const data = (await response.json()) as SessionDetail & {
         error?: string;
+        saveError?: string;
+        stopped?: boolean;
+        summaryPreview?: string;
+        promptPreview?: string;
         results?: Array<{ provider: string; ok: boolean; error?: string }>;
       };
 
@@ -674,7 +799,17 @@ export default function MeetingRoomClient({
         await loadUsage(data.session.id);
       }
 
-      if (!response.ok) {
+      if (data.saveError) {
+        setSaveWarning(data.saveError);
+      }
+      if (data.summaryPreview) {
+        setSaveWarning((prev) => prev ?? data.summaryPreview ?? null);
+      }
+      if (data.promptPreview) {
+        setSaveWarning((prev) => prev ?? data.promptPreview ?? null);
+      }
+
+      if (!response.ok && action !== "stop") {
         const detail =
           data.results
             ?.filter((item) => !item.ok && item.error)
@@ -683,7 +818,7 @@ export default function MeetingRoomClient({
         throw new Error(detail || "회의를 진행하지 못했습니다.");
       }
 
-      if (action === "round1") setWorkspaceStep(2);
+      if (action === "round1" || action === "retry_round1") setWorkspaceStep(2);
       if (action === "round2") setWorkspaceStep(3);
 
       if (data.error) {
@@ -695,6 +830,16 @@ export default function MeetingRoomClient({
       );
     } finally {
       setBusy(false);
+      setDiscussRun(null);
+    }
+  }
+
+  async function runPromptFlow() {
+    if (!useDeepPrompt) {
+      await runDiscuss("simple_summary");
+      await runDiscuss("round2");
+    } else {
+      await runDiscuss("round2");
     }
   }
 
@@ -1198,9 +1343,17 @@ export default function MeetingRoomClient({
       {workspaceStep === 1 ? (
         <div className={`${CARD} grid gap-4 p-5`}>
           <h3 className="text-lg font-semibold">안건 입력</h3>
-          <span className="w-fit rounded-full border border-emerald-500/40 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-300">
-            자동 포함됨: 프로젝트 구조 + README/설정 파일
-          </span>
+          <label className="flex flex-wrap items-center gap-2 text-sm text-[#8B949E]">
+            <input
+              type="checkbox"
+              checked={includeProjectOverview}
+              onChange={(event) => setIncludeProjectOverview(event.target.checked)}
+            />
+            프로젝트 구조·README/설정 파일을 1차 회의·지시문에 포함
+          </label>
+          {codeContext.includes(TRUNCATION_NOTICE) ? (
+            <p className="text-xs text-amber-300">{TRUNCATION_NOTICE} — 참고 파일 일부만 AI에 전달됩니다.</p>
+          ) : null}
           <textarea
             value={agenda}
             onChange={(event) => setAgenda(event.target.value)}
@@ -1222,19 +1375,45 @@ export default function MeetingRoomClient({
               ))
             )}
           </div>
-          <button
-            type="button"
-            disabled={busy || !selectedSessionId}
-            onClick={() => void runDiscuss("round1")}
-            className={BTN_PRIMARY}
-          >
-            {busy ? "진행 중..." : "1차 회의 시작"}
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={busy || !selectedSessionId}
+              onClick={() => void runDiscuss("round1")}
+              className={BTN_PRIMARY}
+            >
+              {busy ? "진행 중..." : "1차 회의 시작"}
+            </button>
+            {busy ? (
+              <button
+                type="button"
+                onClick={() => void runDiscuss("stop")}
+                className={BTN_GHOST}
+              >
+                중지
+              </button>
+            ) : null}
+          </div>
         </div>
       ) : null}
 
       {workspaceStep === 2 ? (
         <div className="grid gap-4">
+          {saveWarning ? (
+            <p className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
+              {saveWarning}
+            </p>
+          ) : null}
+          {discussRun ? (
+            <p className="text-xs text-[#8B949E]">
+              진행: {discussRun.kind}
+              {discussRun.stopped ? " · 중지 요청됨" : ""}
+              {" · "}
+              {Object.entries(discussRun.providers)
+                .map(([name, state]) => `${name}: ${state}`)
+                .join(" · ")}
+            </p>
+          ) : null}
           <div className="lg:hidden">
             <div className="flex gap-2">
               {(["gemini", "chatgpt", "claude"] as OpinionTab[]).map((tab) => (
@@ -1266,11 +1445,19 @@ export default function MeetingRoomClient({
                   <h3 className="text-sm font-semibold">{PROVIDER_LABEL[provider]}</h3>
                   {opinion ? (
                     <>
+                      {(() => {
+                        const { meta } = parseAiMessageContent(opinion.content);
+                        const status = opinionStatusLabel(meta);
+                        return status ? (
+                          <p className="mt-2 text-xs text-amber-300">상태: {status}</p>
+                        ) : null;
+                      })()}
                       <p className="mt-3 whitespace-pre-wrap text-sm leading-6 text-[#C9D1D9]">
-                        {opinion.content}
+                        {displayMessageContent(opinion.content)}
                       </p>
                       <p className="mt-3 text-xs text-[#8B949E]">
-                        입력 {opinion.input_tokens ?? "-"} · 출력 {opinion.output_tokens ?? "-"} 토큰
+                        입력 {opinion.input_tokens ?? "알 수 없음"} · 출력{" "}
+                        {opinion.output_tokens ?? "알 수 없음"} 토큰
                       </p>
                     </>
                   ) : (
@@ -1294,6 +1481,14 @@ export default function MeetingRoomClient({
             {savedFeedback ? (
               <p className="text-xs text-[#8B949E]">저장된 중간 개입: {savedFeedback.content}</p>
             ) : null}
+            <label className="flex items-center gap-2 text-sm text-[#8B949E]">
+              <input
+                type="checkbox"
+                checked={useDeepPrompt}
+                onChange={(event) => setUseDeepPrompt(event.target.checked)}
+              />
+              심층 지시문 (끄면 간단 종합 후 짧은 지시문)
+            </label>
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
@@ -1303,13 +1498,32 @@ export default function MeetingRoomClient({
               >
                 중간 개입 저장
               </button>
+              {hasRound1Attempt ? (
+                <button
+                  type="button"
+                  disabled={busy || !selectedSessionId}
+                  onClick={() => void runDiscuss("retry_round1")}
+                  className={BTN_GHOST}
+                >
+                  실패 AI 재시도
+                </button>
+              ) : null}
+              {busy ? (
+                <button
+                  type="button"
+                  onClick={() => void runDiscuss("stop")}
+                  className={BTN_GHOST}
+                >
+                  중지
+                </button>
+              ) : null}
               <button
                 type="button"
                 disabled={busy || !selectedSessionId}
-                onClick={() => void runDiscuss("round2")}
+                onClick={() => void runPromptFlow()}
                 className={BTN_BLUE}
               >
-                최종 지시문 생성
+                {busy ? "진행 중..." : useDeepPrompt ? "심층 지시문 생성" : "간단 검토·지시문"}
               </button>
             </div>
           </div>

@@ -8,12 +8,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { getProject, saveProjectContext, type Project } from "@/lib/db";
 import { getProjectWorkDir } from "@/lib/git-sync";
+import { CHECKED_FILES_TOTAL_MAX_BYTES } from "@/lib/ai-config";
 import {
   inspectRelativePath,
   isBlockedDirectoryName,
   looksBinary,
+  sanitizeTextForAi,
   resolveInsideRoot,
 } from "@/lib/security-filter";
+import { TRUNCATION_NOTICE } from "@/lib/meeting-ui-constants";
 
 /** 미리보기 파일 트리의 최대 깊이입니다. 루트 바로 아래가 1입니다. */
 export const PROJECT_TREE_MAX_DEPTH = 4;
@@ -357,6 +360,25 @@ export function extractCheckedFilesContext(saved: string): string {
   return text;
 }
 
+export type MergeDiscussCodeContextOptions = {
+  /** false면 프로젝트 구조·핵심 문서 블록을 넣지 않습니다. */
+  includeProjectOverview?: boolean;
+};
+
+/** 체크한 파일 본문을 합치되 200KB를 넘으면 자릅니다. */
+export function limitCheckedFilesContext(checked: string): string {
+  const sanitized = sanitizeTextForAi(checked.trim());
+  if (!sanitized) return "";
+  const bytes = Buffer.byteLength(sanitized, "utf8");
+  if (bytes <= CHECKED_FILES_TOTAL_MAX_BYTES) return sanitized;
+
+  let cut = sanitized;
+  while (cut.length > 0 && Buffer.byteLength(cut, "utf8") > CHECKED_FILES_TOTAL_MAX_BYTES) {
+    cut = cut.slice(0, Math.floor(cut.length * 0.9));
+  }
+  return `${cut}\n\n${TRUNCATION_NOTICE}`;
+}
+
 /**
  * 회의 때 모든 모델에게 보낼 코드 컨텍스트를 만듭니다.
  * 앞에 프로젝트 구조와 핵심 문서를 넣고, 체크한 파일 전체 내용은 그 뒤에 붙입니다.
@@ -364,21 +386,25 @@ export function extractCheckedFilesContext(saved: string): string {
 export function mergeDiscussCodeContext(
   projectId: number,
   checkedFilesContext: string,
+  options?: MergeDiscussCodeContextOptions,
 ): string {
+  const includeOverview = options?.includeProjectOverview !== false;
   let overview = "";
-  try {
-    const snapshot = collectProjectContext(projectId);
-    overview = snapshot.overview.trim();
-    if (!overview && snapshot.reason) {
-      overview = `(프로젝트 구조를 아직 넣지 못했습니다. ${snapshot.reason})`;
+  if (includeOverview) {
+    try {
+      const snapshot = collectProjectContext(projectId);
+      overview = snapshot.overview.trim();
+      if (!overview && snapshot.reason) {
+        overview = `(프로젝트 구조를 아직 넣지 못했습니다. ${snapshot.reason})`;
+      }
+    } catch (error) {
+      const reason =
+        error instanceof Error ? error.message : "프로젝트 구조를 읽지 못했습니다.";
+      overview = `(프로젝트 구조를 아직 넣지 못했습니다. ${reason})`;
     }
-  } catch (error) {
-    const reason =
-      error instanceof Error ? error.message : "프로젝트 구조를 읽지 못했습니다.";
-    overview = `(프로젝트 구조를 아직 넣지 못했습니다. ${reason})`;
   }
 
-  const checked = extractCheckedFilesContext(checkedFilesContext);
+  const checked = limitCheckedFilesContext(extractCheckedFilesContext(checkedFilesContext));
   const parts: string[] = [];
   if (overview) {
     parts.push(PROJECT_CONTEXT_HEADER, overview);

@@ -34,6 +34,55 @@ function sessionPayload(session: Session, extra?: Record<string, unknown>) {
   };
 }
 
+async function loadDiffSummary(projectId: number): Promise<string> {
+  try {
+    return await readLatestDiff(projectId);
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Diff를 읽지 못했습니다.";
+    return `(Diff를 읽지 못했습니다: ${maskSecrets(message)})`;
+  }
+}
+
+function formatReviewResponse(review: Awaited<ReturnType<typeof runJointReview>>) {
+  const resultsPayload = review.results.map((item) => ({
+    provider: item.provider,
+    ok: item.ok,
+    cancelled: item.cancelled,
+    model: item.model,
+    error: item.error,
+    input_tokens: item.inputTokens,
+    output_tokens: item.outputTokens,
+  }));
+
+  if (review.saveError) {
+    return Response.json(
+      sessionPayload(review.session, {
+        results: resultsPayload,
+        saveError: review.saveError,
+      }),
+      { status: 500 },
+    );
+  }
+
+  if (review.error) {
+    return Response.json(
+      sessionPayload(review.session, {
+        results: resultsPayload,
+        error: review.error,
+        stopped: review.stopped,
+      }),
+      { status: review.stopped ? 200 : 502 },
+    );
+  }
+
+  return Response.json(
+    sessionPayload(review.session, {
+      results: resultsPayload,
+    }),
+  );
+}
+
 function normalizeImages(raw: unknown): AiImageAttachment[] {
   if (!Array.isArray(raw)) return [];
   const images: AiImageAttachment[] = [];
@@ -69,10 +118,37 @@ export async function POST(
     }
 
     const body = (await request.json()) as {
+      action?: "run" | "retry" | "stop";
       errorLog?: string;
       codeContext?: string;
       screenshots?: unknown;
     };
+
+    if (body.action === "stop") {
+      const { requestDiscussStop } = await import("@/lib/discuss-runner");
+      const stopped = requestDiscussStop(sessionId);
+      return Response.json({
+        stopped,
+        message: stopped ? "검토 호출 중지를 요청했습니다." : "실행 중인 검토가 없습니다.",
+      });
+    }
+
+    if (body.action === "retry") {
+      const project = getProject(session.project_id);
+      let diffSummary = "(Diff가 없습니다.)";
+      if (project) {
+        diffSummary = await loadDiffSummary(project.id);
+      }
+      const review = await runJointReview({
+        session,
+        diffSummary,
+        errorLog: (body.errorLog ?? "").trim(),
+        codeContext: (body.codeContext ?? "").trim(),
+        images: normalizeImages(body.screenshots),
+        retryOnly: true,
+      });
+      return formatReviewResponse(review);
+    }
 
     const errorLog = (body.errorLog ?? "").trim();
     const codeContext = (body.codeContext ?? "").trim();
@@ -82,13 +158,7 @@ export async function POST(
     let diffSummary =
       "(Diff가 없습니다. 먼저 최근 변경 내역을 불러오거나 코드를 동기화해 주세요.)";
     if (project) {
-      try {
-        diffSummary = await readLatestDiff(project.id);
-      } catch (error) {
-        const message =
-          error instanceof Error ? error.message : "Diff를 읽지 못했습니다.";
-        diffSummary = `(Diff를 읽지 못했습니다: ${maskSecrets(message)})`;
-      }
+      diffSummary = await loadDiffSummary(project.id);
     }
 
     const review = await runJointReview({
@@ -99,35 +169,7 @@ export async function POST(
       images,
     });
 
-    if (review.error) {
-      return Response.json(
-        sessionPayload(review.session, {
-          results: review.results.map((item) => ({
-            provider: item.provider,
-            ok: item.ok,
-            model: item.model,
-            error: item.error,
-            input_tokens: item.inputTokens,
-            output_tokens: item.outputTokens,
-          })),
-          error: review.error,
-        }),
-        { status: 502 },
-      );
-    }
-
-    return Response.json(
-      sessionPayload(review.session, {
-        results: review.results.map((item) => ({
-          provider: item.provider,
-          ok: item.ok,
-          model: item.model,
-          error: item.error,
-          input_tokens: item.inputTokens,
-          output_tokens: item.outputTokens,
-        })),
-      }),
-    );
+    return formatReviewResponse(review);
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "합동 검토를 진행하지 못했습니다.";

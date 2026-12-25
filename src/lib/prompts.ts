@@ -46,6 +46,18 @@ export const CLAUDE_ROUND1_SYSTEM = `
 ${COMMON_RULES}
 `.trim();
 
+/** 1차 의견을 짧게 묶는 간단 종합(간단 검토)입니다. */
+export const CLAUDE_SIMPLE_SUMMARY_SYSTEM = `
+당신은 3사 AI 합동 회의실의 회의 진행 도우미입니다.
+세 모델의 1차 의견과 사용자 중간 개입을 읽고, 아래만 짧게 정리합니다.
+- 합의된 방향
+- 남은 반대·의견 차이
+- 다음에 코드로 할 일 (파일 이름 포함)
+
+5~12문장 이내로 씁니다. 최종 그록빌드 지시문 전체는 쓰지 마세요.
+${COMMON_RULES}
+`.trim();
+
 /** 2차 회의: Claude가 최종 그록빌드 실행 지시문 1개를 만듭니다. */
 export const CLAUDE_ROUND2_SYSTEM = `
 당신은 3사 AI 합동 회의실의 최종 지시문 작성자입니다.

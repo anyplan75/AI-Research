@@ -98,6 +98,28 @@ export function canSendToAi(input: {
   return { blocked: false, reason: null };
 }
 
+/** 문서 안에 들어 있는 토큰·키처럼 보이는 글자를 가립니다. */
+export function maskSecretsInText(text: string): string {
+  return text
+    .replace(/sk-[A-Za-z0-9_-]{8,}/g, "[숨김]")
+    .replace(/AIza[A-Za-z0-9_-]{8,}/g, "[숨김]")
+    .replace(/ghp_[A-Za-z0-9]{20,}/g, "[숨김]")
+    .replace(/gho_[A-Za-z0-9]{20,}/g, "[숨김]")
+    .replace(
+      /(api[_-]?key\s*[=:]\s*)(["']?)[A-Za-z0-9_\-]{16,}\2/gi,
+      "$1[숨김]",
+    )
+    .replace(
+      /(password\s*[=:]\s*)(["']?)[^\s"']{4,}\2/gi,
+      "$1[숨김]",
+    );
+}
+
+/** 파일 내용을 AI에 보내기 전에 비밀 패턴을 치환합니다. */
+export function sanitizeTextForAi(text: string): string {
+  return maskSecretsInText(text);
+}
+
 /** 저장소 루트 밖으로 나가지 않는 실제 경로를 만듭니다. */
 export function resolveInsideRoot(rootDir: string, relativePath: string): string {
   const root = path.resolve(rootDir);
