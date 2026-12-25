@@ -24,6 +24,10 @@ import {
   buildRound1UserPrompt,
   buildRound2UserPrompt,
 } from "@/lib/prompts";
+import {
+  extractCheckedFilesContext,
+  mergeDiscussCodeContext,
+} from "@/lib/project-context";
 
 export const dynamic = "force-dynamic";
 // 세 모델을 기다리므로 기본보다 길게 기다립니다.
@@ -76,6 +80,9 @@ async function handleRound1(
     return Response.json({ error: "안건을 입력해 주세요." }, { status: 400 });
   }
 
+  // 파일을 체크하지 않아도 프로젝트 구조와 핵심 문서를 넣습니다.
+  const mergedContext = mergeDiscussCodeContext(session.project_id, codeContext);
+
   // 안건과 코드 컨텍스트를 먼저 남겨, 나중에 화면에서 다시 볼 수 있게 합니다.
   createMessage({
     session_id: session.id,
@@ -88,12 +95,12 @@ async function handleRound1(
     stage: "round1",
     role: "system",
     content:
-      codeContext.trim().length > 0
-        ? codeContext.trim()
+      mergedContext.trim().length > 0
+        ? mergedContext.trim()
         : "(이번 회의에서는 코드 컨텍스트가 비어 있습니다.)",
   });
 
-  const userPrompt = buildRound1UserPrompt({ agenda, codeContext });
+  const userPrompt = buildRound1UserPrompt({ agenda, codeContext: mergedContext });
   const results = await callAllProvidersRound1({
     geminiSystem: GEMINI_ROUND1_SYSTEM,
     chatgptSystem: CHATGPT_ROUND1_SYSTEM,
@@ -188,9 +195,15 @@ async function handleRound2(session: Session) {
     );
   }
 
+  // 2차 때도 최신 프로젝트 구조를 앞에 두고, 1차에 붙인 체크 파일은 뒤에 유지합니다.
+  const mergedContext = mergeDiscussCodeContext(
+    session.project_id,
+    extractCheckedFilesContext(codeContext),
+  );
+
   const userPrompt = buildRound2UserPrompt({
     agenda,
-    codeContext,
+    codeContext: mergedContext,
     geminiOpinion: gemini.content,
     chatgptOpinion: chatgpt.content,
     claudeOpinion: claude.content,

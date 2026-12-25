@@ -5,6 +5,7 @@
 
 import { getProject, updateProjectLocalPath } from "@/lib/db";
 import { maskSecrets, readSyncMeta, syncProjectRepo } from "@/lib/git-sync";
+import { collectProjectContext } from "@/lib/project-context";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
@@ -66,10 +67,13 @@ export async function POST(
 
     const result = await syncProjectRepo(project);
     const updated = updateProjectLocalPath(project.id, result.localPath);
+    // 최신 코드를 받은 뒤 구조와 핵심 문서를 다시 모읍니다.
+    const context = collectProjectContext(project.id);
     return Response.json({
       project: updated,
       syncedAt: result.syncedAt,
       branch: result.branch,
+      context,
     });
   } catch (error) {
     const message =
