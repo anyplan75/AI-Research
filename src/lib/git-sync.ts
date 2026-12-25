@@ -66,7 +66,7 @@ export function maskSecrets(text: string, token?: string | null): string {
     .slice(0, 400);
 }
 
-function readGithubToken(): string | null {
+export function readGithubToken(): string | null {
   const value = process.env.GITHUB_TOKEN;
   if (!value || value.trim().length === 0) return null;
   return value.trim();
@@ -222,7 +222,7 @@ export function normalizeGithubUrl(repoUrl: string): string {
   throw new Error("GitHub 저장소 주소만 사용할 수 있습니다.");
 }
 
-function normalizeBranch(branch: string | null | undefined): string {
+export function normalizeBranch(branch: string | null | undefined): string {
   const value = (branch ?? "main").trim() || "main";
   if (!/^[A-Za-z0-9._/-]+$/.test(value) || value.includes("..")) {
     throw new Error("브랜치 이름이 올바르지 않습니다.");
@@ -263,7 +263,7 @@ async function runGit(
   }
 }
 
-function isGitRepo(dir: string): boolean {
+export function isGitRepo(dir: string): boolean {
   return fs.existsSync(path.join(dir, ".git"));
 }
 

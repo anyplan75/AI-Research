@@ -19,6 +19,8 @@ export type Project = {
   repo_url: string | null;
   default_branch: string | null;
   local_path: string | null;
+  /** 실제 작업 폴더. 예: /Users/anyplan/Dev/Smart-Clip. 없으면 로컬 반영을 건너뜁니다. */
+  work_dir: string | null;
   created_at: string;
   context_overview: string | null;
   context_tree: string | null;
@@ -72,6 +74,7 @@ export type NewProjectInput = {
   repo_url?: string | null;
   default_branch?: string | null;
   local_path?: string | null;
+  work_dir?: string | null;
 };
 
 export type NewSessionInput = {
@@ -124,6 +127,7 @@ function ensureSchema(db: Database.Database): void {
       repo_url TEXT,
       default_branch TEXT,
       local_path TEXT,
+      work_dir TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -168,6 +172,7 @@ function ensureSchema(db: Database.Database): void {
 
   migrateSessionsStatusCheck(db);
   migrateProjectContextColumns(db);
+  migrateProjectWorkDirColumn(db);
   migrateSessionRetryResetColumn(db);
 }
 
@@ -182,6 +187,20 @@ function migrateSessionRetryResetColumn(db: Database.Database): void {
   const names = new Set(columns.map((column) => column.name));
   if (!names.has("retry_reset_at")) {
     db.exec(`ALTER TABLE sessions ADD COLUMN retry_reset_at TEXT`);
+  }
+}
+
+/**
+ * 실제 작업 폴더 컬럼만 더합니다.
+ * 기존 프로젝트·회의 줄은 지우지 않습니다.
+ */
+function migrateProjectWorkDirColumn(db: Database.Database): void {
+  const columns = db.prepare(`PRAGMA table_info(projects)`).all() as Array<{
+    name: string;
+  }>;
+  const names = new Set(columns.map((column) => column.name));
+  if (!names.has("work_dir")) {
+    db.exec(`ALTER TABLE projects ADD COLUMN work_dir TEXT`);
   }
 }
 
@@ -286,14 +305,15 @@ export function createProject(input: NewProjectInput): Project {
   const db = getDb();
   const result = db
     .prepare(
-      `INSERT INTO projects (name, repo_url, default_branch, local_path, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO projects (name, repo_url, default_branch, local_path, work_dir, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
     )
     .run(
       name,
       emptyToNull(input.repo_url),
       emptyToNull(input.default_branch),
       emptyToNull(input.local_path),
+      emptyToNull(input.work_dir),
       nowIso(),
     );
 
@@ -313,13 +333,27 @@ export function createProject(input: NewProjectInput): Project {
 }
 
 const PROJECT_COLUMNS =
-  "id, name, repo_url, default_branch, local_path, created_at, context_overview, context_tree, context_file_count, context_total_bytes, context_collected_at";
+  "id, name, repo_url, default_branch, local_path, work_dir, created_at, context_overview, context_tree, context_file_count, context_total_bytes, context_collected_at";
 const SESSION_COLUMNS =
   "id, project_id, title, round_number, status, final_prompt, created_at, retry_reset_at";
 const MESSAGE_COLUMNS =
   "id, session_id, stage, role, content, input_tokens, output_tokens, created_at";
 const RUN_COLUMNS =
   "id, session_id, branch_name, retry_count, status, stdout_log, stderr_log, diff_summary, started_at, finished_at";
+
+/** 실제 작업 폴더 경로를 저장합니다. 빈 값이면 비웁니다. */
+export function updateProjectWorkDir(id: number, workDir: string | null): Project {
+  const db = getDb();
+  db.prepare(`UPDATE projects SET work_dir = ? WHERE id = ?`).run(
+    emptyToNull(workDir),
+    id,
+  );
+  const updated = getProject(id);
+  if (!updated) {
+    throw new Error("작업 폴더를 저장한 뒤 다시 읽지 못했습니다.");
+  }
+  return updated;
+}
 
 /** 미러링이 끝난 뒤 맥미니 안의 로컬 경로를 적어 둡니다. */
 export function updateProjectLocalPath(id: number, localPath: string): Project {
