@@ -77,6 +77,27 @@ const STATUS_LABEL: Record<Session["status"], string> = {
   discussing: "토론 중",
   prompt_ready: "지시문 준비됨",
   reviewed: "검토 끝",
+  running: "실행 중",
+  halted: "중단됨",
+};
+
+type GrokRunInfo = {
+  id: number;
+  branch_name: string | null;
+  retry_count: number;
+  status: "queued" | "running" | "success" | "failed" | "halted";
+  stdout_log: string | null;
+  stderr_log: string | null;
+  diff_summary: string | null;
+};
+
+type GrokRunView = {
+  run: GrokRunInfo | null;
+  session?: Session;
+  prUrl: string | null;
+  canRetry: boolean;
+  haltSummary: string | null;
+  missingCommand: boolean;
 };
 
 const EMPTY_CODE_PLACEHOLDER =
@@ -132,6 +153,8 @@ export default function MeetingRoomClient({
   const [errorLog, setErrorLog] = useState("");
   const [screenshots, setScreenshots] = useState<ScreenshotItem[]>([]);
   const [usage, setUsage] = useState<UsageReport | null>(null);
+  const [grokView, setGrokView] = useState<GrokRunView | null>(null);
+  const [grokNotice, setGrokNotice] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -182,6 +205,27 @@ export default function MeetingRoomClient({
     void loadTree(selectedProjectId);
     // 프로젝트 번호가 바뀔 때만 읽습니다.
   }, [selectedProjectId]);
+
+  // 실행 중이면 검토실 로그를 주기적으로 다시 읽습니다.
+  useEffect(() => {
+    if (!selectedSessionId) return;
+    const running =
+      currentSession?.status === "running" ||
+      grokView?.run?.status === "queued" ||
+      grokView?.run?.status === "running";
+    if (!running) return;
+
+    const timer = window.setInterval(() => {
+      void loadGrok(selectedSessionId)
+        .then(() => loadSession(selectedSessionId))
+        .catch(() => {
+          // 폴링 실패는 다음 주기에 다시 시도합니다.
+        });
+    }, 2000);
+    return () => window.clearInterval(timer);
+    // 실행 상태가 바뀔 때만 폴링을 다시 켭니다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedSessionId, currentSession?.status, grokView?.run?.status]);
 
   // 처음 열 때 이미 고른 회차가 있으면 저장된 회의 내용을 불러옵니다.
   useEffect(() => {
@@ -260,6 +304,61 @@ export default function MeetingRoomClient({
     );
     setFeedback(savedNote?.content ?? "");
     await loadUsage(data.session.id);
+    await loadGrok(data.session.id);
+  }
+
+  async function loadGrok(sessionId: number) {
+    const response = await fetch(`/api/sessions/${sessionId}/run-grok`);
+    const data = (await response.json()) as GrokRunView & { error?: string };
+    if (!response.ok) {
+      throw new Error(data.error || "실행 상태를 읽지 못했습니다.");
+    }
+    setGrokView({
+      run: data.run,
+      prUrl: data.prUrl,
+      canRetry: data.canRetry,
+      haltSummary: data.haltSummary,
+      missingCommand: data.missingCommand,
+    });
+    if (data.session) {
+      setCurrentSession(data.session);
+    }
+  }
+
+  async function handleRunGrok() {
+    if (!selectedSessionId) {
+      setError("먼저 왼쪽에서 회의를 만들거나 골라 주세요.");
+      return;
+    }
+    setError(null);
+    setGrokNotice(null);
+    try {
+      const response = await fetch(`/api/sessions/${selectedSessionId}/run-grok`, {
+        method: "POST",
+      });
+      const data = (await response.json()) as GrokRunView & {
+        error?: string;
+        run_id?: number;
+      };
+      if (!response.ok) {
+        const message = data.error || "그록빌드를 시작하지 못했습니다.";
+        setGrokNotice(message);
+        throw new Error(message);
+      }
+      setGrokView({
+        run: data.run,
+        prUrl: data.prUrl,
+        canRetry: data.canRetry,
+        haltSummary: data.haltSummary,
+        missingCommand: data.missingCommand,
+      });
+      await refreshLists();
+      await loadSession(selectedSessionId);
+    } catch (caught) {
+      setError(
+        caught instanceof Error ? caught.message : "그록빌드를 시작하지 못했습니다.",
+      );
+    }
   }
 
   async function handleCreateProject(event: FormEvent<HTMLFormElement>) {
@@ -721,7 +820,15 @@ export default function MeetingRoomClient({
                 <span className="font-medium">
                   {session.round_number}회 · {session.title}
                 </span>
-                <span className="mt-1 block text-xs text-zinc-500">
+                <span
+                  className={`mt-1 inline-block rounded-full px-2 py-0.5 text-xs ${
+                    session.status === "running"
+                      ? "bg-amber-100 text-amber-800"
+                      : session.status === "halted"
+                        ? "bg-red-100 text-red-700"
+                        : "bg-zinc-100 text-zinc-600"
+                  }`}
+                >
                   {STATUS_LABEL[session.status]}
                 </span>
               </button>
@@ -889,6 +996,33 @@ export default function MeetingRoomClient({
             아직 최종 지시문이 없습니다.
           </p>
         )}
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={!finalPrompt || currentSession?.status === "running" || currentSession?.status === "halted"}
+            onClick={() => void handleRunGrok()}
+            className="rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60"
+          >
+            그록빌드 실행
+          </button>
+          {grokView?.canRetry ? (
+            <button
+              type="button"
+              disabled={currentSession?.status === "running"}
+              onClick={() => void handleRunGrok()}
+              className="rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60"
+            >
+              재수정 실행
+            </button>
+          ) : null}
+        </div>
+        {grokNotice ? (
+          <p className="mt-2 text-xs text-red-600">{grokNotice}</p>
+        ) : grokView?.missingCommand ? (
+          <p className="mt-2 text-xs text-zinc-500">
+            GROKBUILD_CMD가 없습니다. .env.local에 실행 명령을 넣어 주세요. 명령은 추측해서 만들지 않습니다.
+          </p>
+        ) : null}
       </article>
     </section>
   );
@@ -1051,6 +1185,48 @@ export default function MeetingRoomClient({
           ))}
         </div>
       ) : null}
+
+      <article className="rounded-xl border border-zinc-200 bg-white p-3">
+        <h3 className="text-sm font-semibold">그록빌드 실행 기록</h3>
+        {grokView?.run ? (
+          <div className="mt-2 space-y-2 text-xs text-zinc-700">
+            <p>작업 브랜치: {grokView.run.branch_name || "-"}</p>
+            <p>상태: {grokView.run.status}</p>
+            {grokView.prUrl ? (
+              <a
+                href={grokView.prUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-block text-emerald-800 underline"
+              >
+                GitHub PR 확인
+              </a>
+            ) : null}
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg bg-zinc-50 p-2">
+              {grokView.run.stdout_log || "(표준 출력이 아직 없습니다.)"}
+            </pre>
+            <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded-lg bg-zinc-50 p-2">
+              {grokView.run.stderr_log || "(오류 출력이 아직 없습니다.)"}
+            </pre>
+            {grokView.canRetry ? (
+              <button
+                type="button"
+                onClick={() => void handleRunGrok()}
+                className="rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-medium text-white"
+              >
+                재수정 실행
+              </button>
+            ) : null}
+            {grokView.haltSummary ? (
+              <p className="text-red-600">{grokView.haltSummary}</p>
+            ) : null}
+          </div>
+        ) : (
+          <p className="mt-2 text-xs text-zinc-500">
+            그록빌드를 실행하면 로그와 작업 브랜치가 여기에 보입니다.
+          </p>
+        )}
+      </article>
 
       <article className="rounded-xl border border-zinc-200 bg-white p-3">
         <h3 className="text-sm font-semibold">최종 지시문 다시 보기</h3>

@@ -1,7 +1,8 @@
 /**
- * GitHub 저장소를 맥미니 안에 읽기 전용으로 미러링합니다.
+ * GitHub 저장소를 맥미니 안에 미러링하고, 그록빌드 작업 브랜치를 다룹니다.
  * git 명령은 execFile만 쓰고, 셸 문자열로 이어 붙이지 않습니다.
  * 토큰 값은 로그·화면·오류 문구에 넣지 않습니다.
+ * main/master로는 직접 push하지 않습니다.
  */
 
 import { execFile } from "node:child_process";
@@ -200,6 +201,8 @@ export async function syncProjectRepo(project: Project): Promise<{
     );
   } else {
     await runGit(["fetch"], { cwd: mirrorDir, token });
+    // 작업 브랜치에 남아 있으면 기본 브랜치로 돌아간 뒤 맞춥니다.
+    await runGitLocal(["checkout", "-B", branch, `origin/${branch}`], mirrorDir, token);
     await runGit(["reset", "--hard", `origin/${branch}`], {
       cwd: mirrorDir,
       token,
@@ -359,5 +362,158 @@ export async function readLatestDiff(projectId: number): Promise<string> {
       return "(이전 커밋이 없어 Diff를 만들 수 없습니다.)";
     }
     throw new Error(maskSecrets(message, token));
+  }
+}
+
+/** 작업 브랜치 이름입니다. 예: ai-run/session-3-try-1 */
+export function makeRunBranchName(sessionId: number, tryNumber: number): string {
+  if (!Number.isInteger(sessionId) || sessionId <= 0) {
+    throw new Error("회의 번호가 올바르지 않습니다.");
+  }
+  if (!Number.isInteger(tryNumber) || tryNumber <= 0) {
+    throw new Error("재시도 번호가 올바르지 않습니다.");
+  }
+  return `ai-run/session-${sessionId}-try-${tryNumber}`;
+}
+
+/** main 또는 master로는 직접 올리지 못하게 막습니다. */
+export function assertSafePushBranch(branchName: string): void {
+  const normalized = branchName.trim().toLowerCase();
+  if (normalized === "main" || normalized === "master") {
+    throw new Error("main 또는 master 브랜치로는 직접 push할 수 없습니다.");
+  }
+  if (!/^ai-run\/session-\d+-try-\d+$/.test(branchName)) {
+    throw new Error("작업 브랜치 이름이 올바르지 않습니다.");
+  }
+}
+
+async function runGitLocal(
+  args: string[],
+  cwd: string,
+  token?: string | null,
+): Promise<string> {
+  try {
+    const result = await execFileAsync("git", args, {
+      cwd,
+      timeout: GIT_TIMEOUT_MS,
+      maxBuffer: 10 * 1024 * 1024,
+      env: gitEnv(),
+    });
+    return (result.stdout ?? "").toString();
+  } catch (error) {
+    const err = error as { stderr?: string; message?: string };
+    const raw = `${err.stderr ?? ""} ${err.message ?? ""}`.trim();
+    throw new Error(maskSecrets(raw || "git 명령을 실행하지 못했습니다.", token));
+  }
+}
+
+/** 미러가 없으면 먼저 받아 오고, 작업 브랜치를 만들어 체크아웃합니다. */
+export async function checkoutRunBranch(
+  project: Project,
+  sessionId: number,
+  tryNumber: number,
+): Promise<{ branchName: string; mirrorDir: string; baseBranch: string }> {
+  const token = readGithubToken();
+  if (!token) {
+    throw new Error("GITHUB_TOKEN이 없습니다. .env.local에 넣어 주세요.");
+  }
+
+  const mirrorDir = getProjectMirrorDir(project.id);
+  if (!isGitRepo(mirrorDir)) {
+    await syncProjectRepo(project);
+  }
+
+  const baseBranch = normalizeBranch(project.default_branch);
+  const branchName = makeRunBranchName(sessionId, tryNumber);
+  assertSafePushBranch(branchName);
+
+  // 기본 브랜치의 최신 내용에서 작업 브랜치를 만듭니다.
+  await runGit(["fetch", "origin", baseBranch], { cwd: mirrorDir, token });
+  await runGitLocal(["checkout", "-B", baseBranch, `origin/${baseBranch}`], mirrorDir, token);
+  await runGitLocal(["checkout", "-B", branchName], mirrorDir, token);
+
+  return { branchName, mirrorDir, baseBranch };
+}
+
+/** 작업 브랜치의 바뀐 내용을 커밋합니다. 변경이 없으면 그대로 둡니다. */
+export async function commitRunChanges(
+  mirrorDir: string,
+  branchName: string,
+): Promise<boolean> {
+  assertSafePushBranch(branchName);
+  const status = await runGitLocal(["status", "--porcelain"], mirrorDir);
+  if (!status.trim()) return false;
+
+  await runGitLocal(["add", "-A"], mirrorDir);
+  await runGitLocal(
+    [
+      "-c",
+      "user.name=meeting-room",
+      "-c",
+      "user.email=meeting-room@local",
+      "commit",
+      "-m",
+      `회의실 자동 실행: ${branchName}`,
+    ],
+    mirrorDir,
+  );
+  return true;
+}
+
+/** 기본 브랜치와 작업 브랜치의 차이 요약을 읽습니다. */
+export async function readRunDiff(
+  mirrorDir: string,
+  baseBranch: string,
+): Promise<string> {
+  try {
+    const stat = await runGitLocal(["diff", "--stat", `${baseBranch}...HEAD`], mirrorDir);
+    const patch = await runGitLocal(["diff", `${baseBranch}...HEAD`], mirrorDir);
+    const summary = `${stat.trim()}\n\n${patch.trim()}`.trim();
+    if (!summary) return "(작업 브랜치에 변경 내역이 없습니다.)";
+    if (summary.length > MAX_DIFF_CHARS) {
+      return `${summary.slice(0, MAX_DIFF_CHARS)}\n\n...(내용이 길어 앞부분만 보여 줍니다.)`;
+    }
+    return summary;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return `(Diff를 읽지 못했습니다: ${maskSecrets(message)})`;
+  }
+}
+
+/** 작업 브랜치만 GitHub에 올립니다. main/master는 코드에서 막습니다. */
+export async function pushRunBranch(
+  project: Project,
+  branchName: string,
+): Promise<void> {
+  const token = readGithubToken();
+  if (!token) {
+    throw new Error("GITHUB_TOKEN이 없습니다. .env.local에 넣어 주세요.");
+  }
+  assertSafePushBranch(branchName);
+
+  const mirrorDir = getProjectMirrorDir(project.id);
+  if (!isGitRepo(mirrorDir)) {
+    throw new Error("아직 코드를 불러오지 않았습니다.");
+  }
+
+  await runGit(["push", "-u", "origin", branchName], {
+    cwd: mirrorDir,
+    token,
+  });
+}
+
+/** GitHub에서 작업 브랜치로 PR을 열 수 있는 확인 주소입니다. */
+export function buildPullRequestUrl(
+  repoUrl: string | null | undefined,
+  baseBranch: string | null | undefined,
+  branchName: string | null | undefined,
+): string | null {
+  if (!repoUrl || !branchName) return null;
+  try {
+    const clean = normalizeGithubUrl(repoUrl).replace(/\.git$/, "");
+    const base = normalizeBranch(baseBranch);
+    return `${clean}/compare/${encodeURIComponent(base)}...${encodeURIComponent(branchName)}?expand=1`;
+  } catch {
+    return null;
   }
 }

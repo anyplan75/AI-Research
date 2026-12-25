@@ -22,8 +22,16 @@ export type Project = {
   created_at: string;
 };
 
-/** 회의(세션) 상태. 나중에 회의 진행 기능에서 사용합니다. */
-export type SessionStatus = "discussing" | "prompt_ready" | "reviewed";
+/** 회의(세션) 상태. running은 그록빌드 실행 중, halted는 연속 실패로 멈춘 상태입니다. */
+export type SessionStatus =
+  | "discussing"
+  | "prompt_ready"
+  | "reviewed"
+  | "running"
+  | "halted";
+
+/** 그록빌드 실행 한 번의 상태 */
+export type RunStatus = "queued" | "running" | "success" | "failed" | "halted";
 
 /** 메시지 단계 */
 export type MessageStage = "round1" | "user_feedback" | "round2" | "review";
@@ -73,6 +81,19 @@ export type NewMessageInput = {
   output_tokens?: number | null;
 };
 
+export type Run = {
+  id: number;
+  session_id: number;
+  branch_name: string | null;
+  retry_count: number;
+  status: RunStatus;
+  stdout_log: string | null;
+  stderr_log: string | null;
+  diff_summary: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+};
+
 /** 서버가 켜져 있는 동안 DB 연결을 한 번만 만들어 재사용합니다. */
 let dbInstance: Database.Database | null = null;
 
@@ -104,7 +125,7 @@ function ensureSchema(db: Database.Database): void {
       project_id INTEGER NOT NULL,
       title TEXT NOT NULL,
       round_number INTEGER NOT NULL DEFAULT 1,
-      status TEXT NOT NULL CHECK (status IN ('discussing', 'prompt_ready', 'reviewed')),
+      status TEXT NOT NULL CHECK (status IN ('discussing', 'prompt_ready', 'reviewed', 'running', 'halted')),
       final_prompt TEXT,
       created_at TEXT NOT NULL,
       FOREIGN KEY (project_id) REFERENCES projects(id)
@@ -121,7 +142,60 @@ function ensureSchema(db: Database.Database): void {
       created_at TEXT NOT NULL,
       FOREIGN KEY (session_id) REFERENCES sessions(id)
     );
+
+    CREATE TABLE IF NOT EXISTS runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id INTEGER NOT NULL,
+      branch_name TEXT,
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'success', 'failed', 'halted')),
+      stdout_log TEXT,
+      stderr_log TEXT,
+      diff_summary TEXT,
+      started_at TEXT,
+      finished_at TEXT,
+      FOREIGN KEY (session_id) REFERENCES sessions(id)
+    );
   `);
+
+  migrateSessionsStatusCheck(db);
+}
+
+/**
+ * 예전 DB의 sessions.status 제한을 넓힙니다.
+ * 표와 기존 줄은 지우지 않고, 새 표를 만든 뒤 내용을 그대로 옮깁니다.
+ */
+function migrateSessionsStatusCheck(db: Database.Database): void {
+  const row = db
+    .prepare(
+      `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'`,
+    )
+    .get() as { sql: string } | undefined;
+  if (!row?.sql || row.sql.includes("'halted'")) return;
+
+  db.pragma("foreign_keys = OFF");
+  const migrate = db.transaction(() => {
+    db.exec(`
+      CREATE TABLE sessions_migrated (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        round_number INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL CHECK (status IN ('discussing', 'prompt_ready', 'reviewed', 'running', 'halted')),
+        final_prompt TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (project_id) REFERENCES projects(id)
+      );
+      INSERT INTO sessions_migrated
+        (id, project_id, title, round_number, status, final_prompt, created_at)
+      SELECT id, project_id, title, round_number, status, final_prompt, created_at
+      FROM sessions;
+      DROP TABLE sessions;
+      ALTER TABLE sessions_migrated RENAME TO sessions;
+    `);
+  });
+  migrate();
+  db.pragma("foreign_keys = ON");
 }
 
 /** DB를 열고 스키마를 맞춘 뒤 연결을 돌려줍니다. */
@@ -194,6 +268,8 @@ const SESSION_COLUMNS =
   "id, project_id, title, round_number, status, final_prompt, created_at";
 const MESSAGE_COLUMNS =
   "id, session_id, stage, role, content, input_tokens, output_tokens, created_at";
+const RUN_COLUMNS =
+  "id, session_id, branch_name, retry_count, status, stdout_log, stderr_log, diff_summary, started_at, finished_at";
 
 /** 미러링이 끝난 뒤 맥미니 안의 로컬 경로를 적어 둡니다. */
 export function updateProjectLocalPath(id: number, localPath: string): Project {
@@ -387,6 +463,110 @@ export function sumTokenUsage(options?: {
        GROUP BY role`,
     )
     .all(...params) as TokenUsageRow[];
+}
+
+/** 그록빌드 실행 기록을 만듭니다. */
+export function createRun(input: {
+  session_id: number;
+  branch_name: string;
+  retry_count: number;
+}): Run {
+  const db = getDb();
+  const result = db
+    .prepare(
+      `INSERT INTO runs
+        (session_id, branch_name, retry_count, status, stdout_log, stderr_log, diff_summary, started_at, finished_at)
+       VALUES (?, ?, ?, 'queued', '', '', '', ?, NULL)`,
+    )
+    .run(input.session_id, input.branch_name, input.retry_count, nowIso());
+
+  const created = getRun(Number(result.lastInsertRowid));
+  if (!created) {
+    throw new Error("실행 기록을 저장한 뒤 다시 읽지 못했습니다.");
+  }
+  return created;
+}
+
+/** 실행 기록 하나를 읽습니다. */
+export function getRun(id: number): Run | null {
+  const db = getDb();
+  const row = db
+    .prepare(`SELECT ${RUN_COLUMNS} FROM runs WHERE id = ?`)
+    .get(id) as Run | undefined;
+  return row ?? null;
+}
+
+/** 한 회의의 가장 최근 실행 기록을 읽습니다. */
+export function getLatestRun(sessionId: number): Run | null {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT ${RUN_COLUMNS} FROM runs
+       WHERE session_id = ?
+       ORDER BY id DESC
+       LIMIT 1`,
+    )
+    .get(sessionId) as Run | undefined;
+  return row ?? null;
+}
+
+/** 한 회의의 실행 기록을 새것부터 읽습니다. */
+export function listRuns(sessionId: number): Run[] {
+  const db = getDb();
+  return db
+    .prepare(
+      `SELECT ${RUN_COLUMNS} FROM runs
+       WHERE session_id = ?
+       ORDER BY id DESC`,
+    )
+    .all(sessionId) as Run[];
+}
+
+/** 실행 기록의 상태와 로그를 고칩니다. */
+export function updateRun(
+  id: number,
+  patch: Partial<
+    Pick<
+      Run,
+      | "branch_name"
+      | "retry_count"
+      | "status"
+      | "stdout_log"
+      | "stderr_log"
+      | "diff_summary"
+      | "started_at"
+      | "finished_at"
+    >
+  >,
+): Run {
+  const current = getRun(id);
+  if (!current) {
+    throw new Error("실행 기록을 찾을 수 없습니다.");
+  }
+
+  const db = getDb();
+  db.prepare(
+    `UPDATE runs
+     SET branch_name = ?, retry_count = ?, status = ?, stdout_log = ?, stderr_log = ?,
+         diff_summary = ?, started_at = ?, finished_at = ?
+     WHERE id = ?`,
+  ).run(
+    patch.branch_name === undefined ? current.branch_name : patch.branch_name,
+    patch.retry_count ?? current.retry_count,
+    patch.status ?? current.status,
+    patch.stdout_log === undefined ? current.stdout_log : patch.stdout_log,
+    patch.stderr_log === undefined ? current.stderr_log : patch.stderr_log,
+    patch.diff_summary === undefined ? current.diff_summary : patch.diff_summary,
+    patch.started_at === undefined ? current.started_at : patch.started_at,
+    patch.finished_at === undefined ? current.finished_at : patch.finished_at,
+    id,
+  );
+
+  const updated = getRun(id);
+  if (!updated) {
+    throw new Error("실행 기록을 고친 뒤 다시 읽지 못했습니다.");
+  }
+  return updated;
 }
 
 /** 같은 단계·같은 역할의 가장 최근 메시지를 찾습니다. */
