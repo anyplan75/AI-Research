@@ -41,7 +41,12 @@ export type SessionStatus =
 export type RunStatus = "queued" | "running" | "success" | "failed" | "halted";
 
 /** 메시지 단계 */
-export type MessageStage = "round1" | "user_feedback" | "round2" | "review";
+export type MessageStage =
+  | "round1"
+  | "user_feedback"
+  | "cross_discuss"
+  | "round2"
+  | "review";
 
 /** 메시지를 쓴 사람(또는 AI) */
 export type MessageRole = "user" | "gemini" | "chatgpt" | "claude" | "system";
@@ -146,7 +151,7 @@ function ensureSchema(db: Database.Database): void {
     CREATE TABLE IF NOT EXISTS messages (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       session_id INTEGER NOT NULL,
-      stage TEXT NOT NULL CHECK (stage IN ('round1', 'user_feedback', 'round2', 'review')),
+      stage TEXT NOT NULL CHECK (stage IN ('round1', 'user_feedback', 'cross_discuss', 'round2', 'review')),
       role TEXT NOT NULL CHECK (role IN ('user', 'gemini', 'chatgpt', 'claude', 'system')),
       content TEXT NOT NULL,
       input_tokens INTEGER,
@@ -174,6 +179,7 @@ function ensureSchema(db: Database.Database): void {
   migrateProjectContextColumns(db);
   migrateProjectWorkDirColumn(db);
   migrateSessionRetryResetColumn(db);
+  migrateMessagesStageCheck(db);
 }
 
 /**
@@ -225,6 +231,44 @@ function migrateProjectContextColumns(db: Database.Database): void {
       db.exec(`ALTER TABLE projects ADD COLUMN ${name} ${type}`);
     }
   }
+}
+
+/**
+ * 교차 토론 단계를 메시지 표에 더합니다.
+ * 기존 회의 메시지는 지우지 않고 그대로 옮깁니다.
+ */
+function migrateMessagesStageCheck(db: Database.Database): void {
+  const row = db
+    .prepare(
+      `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages'`,
+    )
+    .get() as { sql: string } | undefined;
+  if (!row?.sql || row.sql.includes("'cross_discuss'")) return;
+
+  db.pragma("foreign_keys = OFF");
+  const migrate = db.transaction(() => {
+    db.exec(`
+      CREATE TABLE messages_migrated (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER NOT NULL,
+        stage TEXT NOT NULL CHECK (stage IN ('round1', 'user_feedback', 'cross_discuss', 'round2', 'review')),
+        role TEXT NOT NULL CHECK (role IN ('user', 'gemini', 'chatgpt', 'claude', 'system')),
+        content TEXT NOT NULL,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id)
+      );
+      INSERT INTO messages_migrated
+        (id, session_id, stage, role, content, input_tokens, output_tokens, created_at)
+      SELECT id, session_id, stage, role, content, input_tokens, output_tokens, created_at
+      FROM messages;
+      DROP TABLE messages;
+      ALTER TABLE messages_migrated RENAME TO messages;
+    `);
+  });
+  migrate();
+  db.pragma("foreign_keys = ON");
 }
 
 /**
