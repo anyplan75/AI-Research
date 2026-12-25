@@ -111,10 +111,29 @@ function isInsideDir(parentDir: string, targetDir: string): boolean {
   return target === parent || target.startsWith(prefix);
 }
 
+/**
+ * Docker가 적어 둔 /app 경로를, 지금 서버가 볼 수 있는 폴더로 바꿉니다.
+ * 맥미니에서 서버를 직접 켤 때 필요합니다.
+ */
+export function mapStoredProjectPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  const dockerMirror = "/app/.mirror-repos";
+  if (
+    (trimmed === dockerMirror || trimmed.startsWith(`${dockerMirror}/`)) &&
+    !fs.existsSync(trimmed)
+  ) {
+    const rest = trimmed.slice(dockerMirror.length).replace(/^\/+/, "");
+    return rest
+      ? path.join(process.cwd(), ".mirror-repos", rest)
+      : path.join(process.cwd(), ".mirror-repos");
+  }
+  return trimmed;
+}
+
 /** 사용자가 직접 연결한 로컬 폴더인지 봅니다. 미러 폴더는 여기에 해당하지 않습니다. */
 export function isDirectLocalProject(project: Project): boolean {
   if (!project.local_path || project.local_path.trim().length === 0) return false;
-  const resolved = path.resolve(project.local_path);
+  const resolved = path.resolve(mapStoredProjectPath(project.local_path));
   if (isInsideDir(getReposBaseDir(), resolved)) return false;
   try {
     if (resolved === getProjectMirrorDir(project.id)) return false;
@@ -126,7 +145,7 @@ export function isDirectLocalProject(project: Project): boolean {
 
 /** 로컬 폴더 경로를 확인하고, 서버가 실제로 볼 수 있는 절대 경로를 돌려줍니다. */
 export function resolveLocalProjectPath(rawPath: string): string {
-  const trimmed = rawPath.trim();
+  const trimmed = mapStoredProjectPath(rawPath);
   if (!trimmed) {
     throw new Error("로컬 폴더 경로를 입력해 주세요.");
   }

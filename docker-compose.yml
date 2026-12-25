@@ -22,3 +22,5 @@ services:
       - ./.mirror-repos:/app/.mirror-repos
       # 로컬 폴더 직접 연결이 맥미니의 Dev 경로를 그대로 읽게 합니다.
       - /Users/anyplan/Dev:/Users/anyplan/Dev:ro
+      # /Users/anyplan/.local/bin/agent 는 컨테이너에 없고, 맥용이라 Linux에서 실행되지 않습니다.
+      # agent 실행은 맥미니에서 회의실 서버를 직접 켤 때 됩니다.

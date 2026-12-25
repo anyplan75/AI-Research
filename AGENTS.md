@@ -29,7 +29,7 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
 - 단가는 `src/lib/pricing.ts`에서만 바꾼다. 모델 이름과 맞춘다.
 - Docker 이미지에 `.env.local`과 키를 넣지 않는다. 실행 때 환경으로만 전달한다.
 - DB 백업은 `scripts/backup-db.sh`를 쓴다.
-- 그록빌드 명령은 `.env.local`의 `GROKBUILD_CMD`만 쓰고, 없으면 추측해서 만들지 않는다.
+- 그록빌드 명령은 `.env.local`의 `GROKBUILD_CMD`를 읽고, 없거나 실행 파일이 없으면 `/Users/anyplan/.local/bin/agent`를 쓴다. 키 값은 코드에 넣지 않는다.
 - 작업 브랜치만 push하고 main/master 직접 push는 막는다.
 - launchd 등록 전에 포트 3456이 쓰이면 Docker를 끄지 않는다.
 - 역할 지시문은 `src/lib/prompts.ts`에만 두고, 화면 코드로 내보내지 않는다.
