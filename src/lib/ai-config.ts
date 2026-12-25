@@ -17,6 +17,9 @@ export const AI_MODELS = {
 /** 연결 점검에 쓰는 짧은 출력 한도 (토큰을 너무 많이 쓰지 않게) */
 export const HEALTH_CHECK_MAX_OUTPUT_TOKENS = 256;
 
+/** 회의 토론·최종 지시문 작성에 쓰는 출력 한도 */
+export const DISCUSSION_MAX_OUTPUT_TOKENS = 4096;
+
 /** .env.local에 넣어야 하는 비밀 키 이름. 값은 코드에 적지 않습니다. */
 export const AI_ENV_KEYS = {
   gemini: "GEMINI_API_KEY",

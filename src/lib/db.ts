@@ -59,6 +59,20 @@ export type NewProjectInput = {
   local_path?: string | null;
 };
 
+export type NewSessionInput = {
+  project_id: number;
+  title: string;
+};
+
+export type NewMessageInput = {
+  session_id: number;
+  stage: MessageStage;
+  role: MessageRole;
+  content: string;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+};
+
 /** 서버가 켜져 있는 동안 DB 연결을 한 번만 만들어 재사용합니다. */
 let dbInstance: Database.Database | null = null;
 
@@ -172,4 +186,171 @@ export function createProject(input: NewProjectInput): Project {
   }
 
   return created;
+}
+
+const PROJECT_COLUMNS =
+  "id, name, repo_url, default_branch, local_path, created_at";
+const SESSION_COLUMNS =
+  "id, project_id, title, round_number, status, final_prompt, created_at";
+const MESSAGE_COLUMNS =
+  "id, session_id, stage, role, content, input_tokens, output_tokens, created_at";
+
+/** 프로젝트 하나를 번호로 읽습니다. 없으면 null입니다. */
+export function getProject(id: number): Project | null {
+  const db = getDb();
+  const row = db
+    .prepare(`SELECT ${PROJECT_COLUMNS} FROM projects WHERE id = ?`)
+    .get(id) as Project | undefined;
+  return row ?? null;
+}
+
+/** 회의(세션) 목록을 새것부터 읽습니다. 프로젝트 번호를 주면 그 프로젝트만 봅니다. */
+export function listSessions(projectId?: number): Session[] {
+  const db = getDb();
+  if (typeof projectId === "number") {
+    return db
+      .prepare(
+        `SELECT ${SESSION_COLUMNS} FROM sessions
+         WHERE project_id = ?
+         ORDER BY id DESC`,
+      )
+      .all(projectId) as Session[];
+  }
+
+  return db
+    .prepare(`SELECT ${SESSION_COLUMNS} FROM sessions ORDER BY id DESC`)
+    .all() as Session[];
+}
+
+/** 회의 하나를 번호로 읽습니다. 없으면 null입니다. */
+export function getSession(id: number): Session | null {
+  const db = getDb();
+  const row = db
+    .prepare(`SELECT ${SESSION_COLUMNS} FROM sessions WHERE id = ?`)
+    .get(id) as Session | undefined;
+  return row ?? null;
+}
+
+/** 새 회의(회차)를 만듭니다. 같은 프로젝트의 다음 회차 번호를 자동으로 붙입니다. */
+export function createSession(input: NewSessionInput): Session {
+  const title = input.title.trim();
+  if (!title) {
+    throw new Error("회의 제목은 꼭 필요합니다.");
+  }
+
+  const project = getProject(input.project_id);
+  if (!project) {
+    throw new Error("없는 프로젝트에는 회의를 만들 수 없습니다.");
+  }
+
+  const db = getDb();
+  const last = db
+    .prepare(
+      `SELECT MAX(round_number) AS max_round
+       FROM sessions
+       WHERE project_id = ?`,
+    )
+    .get(input.project_id) as { max_round: number | null };
+  const roundNumber = (last.max_round ?? 0) + 1;
+
+  const result = db
+    .prepare(
+      `INSERT INTO sessions
+        (project_id, title, round_number, status, final_prompt, created_at)
+       VALUES (?, ?, ?, 'discussing', NULL, ?)`,
+    )
+    .run(input.project_id, title, roundNumber, nowIso());
+
+  const created = getSession(Number(result.lastInsertRowid));
+  if (!created) {
+    throw new Error("회의를 저장한 뒤 다시 읽지 못했습니다.");
+  }
+  return created;
+}
+
+/** 회의 상태나 최종 지시문을 바꿉니다. */
+export function updateSession(
+  id: number,
+  patch: { status?: SessionStatus; final_prompt?: string | null },
+): Session {
+  const current = getSession(id);
+  if (!current) {
+    throw new Error("회의를 찾을 수 없습니다.");
+  }
+
+  const db = getDb();
+  db.prepare(
+    `UPDATE sessions
+     SET status = ?, final_prompt = ?
+     WHERE id = ?`,
+  ).run(
+    patch.status ?? current.status,
+    patch.final_prompt === undefined ? current.final_prompt : patch.final_prompt,
+    id,
+  );
+
+  const updated = getSession(id);
+  if (!updated) {
+    throw new Error("회의를 고친 뒤 다시 읽지 못했습니다.");
+  }
+  return updated;
+}
+
+/** 한 회의의 메시지를 오래된 것부터 읽습니다. */
+export function listMessages(sessionId: number): Message[] {
+  const db = getDb();
+  return db
+    .prepare(
+      `SELECT ${MESSAGE_COLUMNS} FROM messages
+       WHERE session_id = ?
+       ORDER BY id ASC`,
+    )
+    .all(sessionId) as Message[];
+}
+
+/** 회의 메시지 한 줄을 저장합니다. 토큰 수는 없으면 비워 둡니다. */
+export function createMessage(input: NewMessageInput): Message {
+  const content = input.content.trim();
+  if (!content) {
+    throw new Error("메시지 내용은 비워 둘 수 없습니다.");
+  }
+
+  const db = getDb();
+  const result = db
+    .prepare(
+      `INSERT INTO messages
+        (session_id, stage, role, content, input_tokens, output_tokens, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      input.session_id,
+      input.stage,
+      input.role,
+      content,
+      input.input_tokens ?? null,
+      input.output_tokens ?? null,
+      nowIso(),
+    );
+
+  const created = db
+    .prepare(`SELECT ${MESSAGE_COLUMNS} FROM messages WHERE id = ?`)
+    .get(result.lastInsertRowid) as Message | undefined;
+
+  if (!created) {
+    throw new Error("메시지를 저장한 뒤 다시 읽지 못했습니다.");
+  }
+  return created;
+}
+
+/** 같은 단계·같은 역할의 가장 최근 메시지를 찾습니다. */
+export function findLatestMessage(
+  messages: Message[],
+  stage: MessageStage,
+  role: MessageRole,
+): Message | null {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const item = messages[index];
+    if (item.stage === stage && item.role === role) return item;
+  }
+  return null;
 }

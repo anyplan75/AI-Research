@@ -1,13 +1,16 @@
 "use client";
 
 /**
- * 메인 화면의 버튼과 입력 폼입니다.
- * 프로젝트 목록의 첫 화면은 서버가 DB에서 읽어 넘겨 줍니다.
+ * 3구역 회의 화면입니다.
+ * 왼쪽은 프로젝트·회차, 가운데는 3사 회의실, 오른쪽은 코드·결과 검토실입니다.
+ * 모바일에서는 하단 탭으로 구역을 바꿉니다.
  */
 
-import { FormEvent, useState } from "react";
-import { useRouter } from "next/navigation";
-import type { Project } from "@/lib/db";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import type { Message, Project, Session } from "@/lib/db";
+
+type MobileTab = "list" | "meet" | "review";
+type OpinionTab = "gemini" | "chatgpt" | "claude";
 
 type AiHealthResult = {
   provider: "gemini" | "chatgpt" | "claude";
@@ -22,93 +25,288 @@ type AiHealthReport = {
   results: AiHealthResult[];
 };
 
-const PROVIDER_LABEL: Record<AiHealthResult["provider"], string> = {
-  gemini: "Gemini",
-  chatgpt: "ChatGPT",
-  claude: "Claude",
+type SessionDetail = {
+  session: Session;
+  project: Project | null;
+  messages: Message[];
 };
+
+const PROVIDER_LABEL: Record<OpinionTab, string> = {
+  gemini: "Gemini · 구조 설계",
+  chatgpt: "ChatGPT · 흐름·예외",
+  claude: "Claude · 구현·검증",
+};
+
+const STATUS_LABEL: Record<Session["status"], string> = {
+  discussing: "토론 중",
+  prompt_ready: "지시문 준비됨",
+  reviewed: "검토 끝",
+};
+
+const EMPTY_CODE_PLACEHOLDER =
+  "(이번 회의에서는 코드 컨텍스트가 비어 있습니다.)";
+
+/** 같은 단계·역할의 가장 최근 메시지를 찾습니다. */
+function latestMessage(
+  messages: Message[],
+  stage: Message["stage"],
+  role: Message["role"],
+): Message | null {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const item = messages[index];
+    if (item.stage === stage && item.role === role) return item;
+  }
+  return null;
+}
 
 export default function MeetingRoomClient({
   initialProjects,
+  initialSessions,
 }: {
   initialProjects: Project[];
+  initialSessions: Session[];
 }) {
-  const router = useRouter();
   const [projects, setProjects] = useState<Project[]>(initialProjects);
-  const [listError, setListError] = useState<string | null>(null);
-  const [formError, setFormError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [sessions, setSessions] = useState<Session[]>(initialSessions);
+  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(
+    initialProjects[0]?.id ?? null,
+  );
+  const [selectedSessionId, setSelectedSessionId] = useState<number | null>(
+    initialSessions[0]?.id ?? null,
+  );
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [currentSession, setCurrentSession] = useState<Session | null>(
+    initialSessions[0] ?? null,
+  );
 
-  const [name, setName] = useState("");
-  const [repoUrl, setRepoUrl] = useState("");
-  const [defaultBranch, setDefaultBranch] = useState("main");
-  const [localPath, setLocalPath] = useState("");
+  const [mobileTab, setMobileTab] = useState<MobileTab>("list");
+  const [opinionTab, setOpinionTab] = useState<OpinionTab>("gemini");
 
+  const [projectName, setProjectName] = useState("");
+  const [sessionTitle, setSessionTitle] = useState("");
+  const [agenda, setAgenda] = useState("");
+  const [codeContext, setCodeContext] = useState("");
+  const [feedback, setFeedback] = useState("");
+
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
   const [health, setHealth] = useState<AiHealthReport | null>(null);
-  const [healthError, setHealthError] = useState<string | null>(null);
+  // 늦게 도착한 이전 회의 읽기가 새 화면을 덮어쓰지 않게 번호를 붙입니다.
+  const loadSeq = useRef(0);
 
-  /** DB에서 프로젝트 목록을 다시 읽어 화면에 보여 줍니다. */
-  async function loadProjects() {
-    setListError(null);
-    try {
-      const response = await fetch("/api/projects");
-      const data = (await response.json()) as {
-        projects?: Project[];
-        error?: string;
-      };
-      if (!response.ok) {
-        throw new Error(data.error || "프로젝트 목록을 읽지 못했습니다.");
-      }
-      setProjects(data.projects ?? []);
-    } catch (error) {
-      setListError(
-        error instanceof Error ? error.message : "프로젝트 목록을 읽지 못했습니다.",
+  const projectSessions = useMemo(
+    () =>
+      sessions.filter((item) =>
+        selectedProjectId ? item.project_id === selectedProjectId : true,
+      ),
+    [sessions, selectedProjectId],
+  );
+
+  const round1Opinions = {
+    gemini: latestMessage(messages, "round1", "gemini"),
+    chatgpt: latestMessage(messages, "round1", "chatgpt"),
+    claude: latestMessage(messages, "round1", "claude"),
+  };
+  const savedFeedback = latestMessage(messages, "user_feedback", "user");
+  const round2Message = latestMessage(messages, "round2", "claude");
+  const finalPrompt = currentSession?.final_prompt || "";
+
+  // 처음 열 때 이미 고른 회차가 있으면 저장된 회의 내용을 불러옵니다.
+  useEffect(() => {
+    if (!initialSessions[0]) return;
+    void loadSession(initialSessions[0].id).catch((caught: unknown) => {
+      setError(
+        caught instanceof Error ? caught.message : "회의를 읽지 못했습니다.",
       );
-    }
+    });
+    // 첫 화면에서 한 번만 읽습니다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function showToast(text: string) {
+    setToast(text);
+    window.setTimeout(() => setToast(null), 2200);
   }
 
-  async function handleCreate(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setFormError(null);
-    setSaving(true);
+  async function refreshLists() {
+    const [projectRes, sessionRes] = await Promise.all([
+      fetch("/api/projects"),
+      fetch("/api/sessions"),
+    ]);
+    const projectData = (await projectRes.json()) as {
+      projects?: Project[];
+      error?: string;
+    };
+    const sessionData = (await sessionRes.json()) as {
+      sessions?: Session[];
+      error?: string;
+    };
+    if (!projectRes.ok) {
+      throw new Error(projectData.error || "프로젝트 목록을 읽지 못했습니다.");
+    }
+    if (!sessionRes.ok) {
+      throw new Error(sessionData.error || "회의 목록을 읽지 못했습니다.");
+    }
+    setProjects(projectData.projects ?? []);
+    setSessions(sessionData.sessions ?? []);
+  }
 
+  async function loadSession(sessionId: number) {
+    const seq = loadSeq.current + 1;
+    loadSeq.current = seq;
+    const response = await fetch(`/api/sessions/${sessionId}`);
+    const data = (await response.json()) as SessionDetail & { error?: string };
+    if (!response.ok) {
+      throw new Error(data.error || "회의를 읽지 못했습니다.");
+    }
+    // 더 나중에 고른 회의가 있으면 이 결과는 버립니다.
+    if (seq !== loadSeq.current) return;
+
+    setSelectedSessionId(data.session.id);
+    setSelectedProjectId(data.session.project_id);
+    setCurrentSession(data.session);
+    setMessages(data.messages);
+
+    const savedAgenda = latestMessage(data.messages, "round1", "user");
+    const savedCode = latestMessage(data.messages, "round1", "system");
+    const savedNote = latestMessage(data.messages, "user_feedback", "user");
+    setAgenda(savedAgenda?.content ?? "");
+    setCodeContext(
+      savedCode && savedCode.content !== EMPTY_CODE_PLACEHOLDER
+        ? savedCode.content
+        : "",
+    );
+    setFeedback(savedNote?.content ?? "");
+  }
+
+  async function handleCreateProject(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError(null);
+    setBusy(true);
     try {
       const response = await fetch("/api/projects", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name,
-          repo_url: repoUrl,
-          default_branch: defaultBranch,
-          local_path: localPath,
-        }),
+        body: JSON.stringify({ name: projectName }),
       });
-      const data = (await response.json()) as { error?: string };
-      if (!response.ok) {
+      const data = (await response.json()) as { project?: Project; error?: string };
+      if (!response.ok || !data.project) {
         throw new Error(data.error || "프로젝트를 저장하지 못했습니다.");
       }
-
-      setName("");
-      setRepoUrl("");
-      setDefaultBranch("main");
-      setLocalPath("");
-      // 저장이 끝나면 DB 목록을 다시 읽습니다.
-      await loadProjects();
-      router.refresh();
-    } catch (error) {
-      setFormError(
-        error instanceof Error ? error.message : "프로젝트를 저장하지 못했습니다.",
+      setProjectName("");
+      await refreshLists();
+      setSelectedProjectId(data.project.id);
+    } catch (caught) {
+      setError(
+        caught instanceof Error ? caught.message : "프로젝트를 저장하지 못했습니다.",
       );
     } finally {
-      setSaving(false);
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateSession(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selectedProjectId) {
+      setError("먼저 프로젝트를 골라 주세요.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      const response = await fetch("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          project_id: selectedProjectId,
+          title: sessionTitle.trim() || "새 회의",
+        }),
+      });
+      const data = (await response.json()) as {
+        session?: Session;
+        error?: string;
+      };
+      if (!response.ok || !data.session) {
+        throw new Error(data.error || "회의를 만들지 못했습니다.");
+      }
+      setSessionTitle("");
+      await refreshLists();
+      await loadSession(data.session.id);
+      setMobileTab("meet");
+    } catch (caught) {
+      setError(
+        caught instanceof Error ? caught.message : "회의를 만들지 못했습니다.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runDiscuss(action: "round1" | "user_feedback" | "round2") {
+    if (!selectedSessionId) {
+      setError("먼저 왼쪽에서 회의를 만들거나 골라 주세요.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      const response = await fetch(`/api/sessions/${selectedSessionId}/discuss`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          agenda,
+          codeContext,
+          feedback,
+        }),
+      });
+      const data = (await response.json()) as SessionDetail & {
+        error?: string;
+        results?: Array<{ provider: string; ok: boolean; error?: string }>;
+      };
+
+      if (data.session) {
+        setCurrentSession(data.session);
+        setMessages(data.messages ?? []);
+        await refreshLists();
+      }
+
+      if (!response.ok) {
+        const detail =
+          data.results
+            ?.filter((item) => !item.ok && item.error)
+            .map((item) => `${item.provider}: ${item.error}`)
+            .join(" / ") || data.error;
+        throw new Error(detail || "회의를 진행하지 못했습니다.");
+      }
+
+      if (data.error) {
+        setError(data.error);
+      }
+    } catch (caught) {
+      setError(
+        caught instanceof Error ? caught.message : "회의를 진행하지 못했습니다.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCopyPrompt() {
+    if (!finalPrompt) return;
+    try {
+      await navigator.clipboard.writeText(finalPrompt);
+      showToast("복사 완료");
+    } catch {
+      setError("복사하지 못했습니다. 지시문을 직접 선택해 복사해 주세요.");
     }
   }
 
   async function handleHealthCheck() {
     setChecking(true);
-    setHealthError(null);
-
+    setError(null);
     try {
       const response = await fetch("/api/health-ai", { method: "POST" });
       const data = (await response.json()) as AiHealthReport & { error?: string };
@@ -116,174 +314,383 @@ export default function MeetingRoomClient({
         throw new Error(data.error || "연결 상태를 확인하지 못했습니다.");
       }
       setHealth(data);
-    } catch (error) {
-      setHealthError(
-        error instanceof Error ? error.message : "연결 상태를 확인하지 못했습니다.",
+    } catch (caught) {
+      setError(
+        caught instanceof Error
+          ? caught.message
+          : "연결 상태를 확인하지 못했습니다.",
       );
     } finally {
       setChecking(false);
     }
   }
 
-  return (
-    <div className="min-h-full bg-zinc-50 text-zinc-900">
-      <main className="mx-auto flex w-full max-w-3xl flex-col gap-8 px-4 py-10">
-        <header className="space-y-2">
-          <p className="text-sm font-medium text-zinc-500">맥미니 사설망용 1단계</p>
-          <h1 className="text-3xl font-semibold tracking-tight">
-            3사 AI 합동 회의실
-          </h1>
-          <p className="text-zinc-600">
-            Gemini, ChatGPT, Claude 연결을 점검하고, 회의할 프로젝트를 저장합니다.
-          </p>
-        </header>
+  const listPanel = (
+    <section className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-4">
+      <div>
+        <p className="text-xs font-medium text-zinc-500">왼쪽 · 목록</p>
+        <h2 className="text-lg font-semibold">프로젝트와 회차</h2>
+      </div>
 
-        <section className="rounded-2xl border border-zinc-200 bg-white p-5 shadow-sm">
-          <h2 className="text-lg font-semibold">3사 AI 연결 상태</h2>
-          <p className="mt-1 text-sm text-zinc-600">
-            버튼을 누르면 세 모델에 동시에 &quot;연결 확인&quot;을 보냅니다.
-          </p>
+      <form className="grid gap-2" onSubmit={(event) => void handleCreateProject(event)}>
+        <label className="grid gap-1 text-sm">
+          새 프로젝트
+          <input
+            required
+            value={projectName}
+            onChange={(event) => setProjectName(event.target.value)}
+            className="rounded-lg border border-zinc-300 px-3 py-2"
+            placeholder="예: 예배관리 앱"
+          />
+        </label>
+        <button
+          type="submit"
+          disabled={busy}
+          className="rounded-lg bg-zinc-900 px-3 py-2 text-sm font-medium text-white disabled:opacity-60"
+        >
+          프로젝트 만들기
+        </button>
+      </form>
+
+      <ul className="space-y-2">
+        {projects.length === 0 ? (
+          <li className="text-sm text-zinc-500">아직 프로젝트가 없습니다.</li>
+        ) : (
+          projects.map((project) => (
+            <li key={project.id}>
+              <button
+                type="button"
+                onClick={() => {
+                  loadSeq.current += 1;
+                  setSelectedProjectId(project.id);
+                  setSelectedSessionId(null);
+                  setCurrentSession(null);
+                  setMessages([]);
+                }}
+                className={`w-full rounded-xl border px-3 py-2 text-left text-sm ${
+                  selectedProjectId === project.id
+                    ? "border-zinc-900 bg-zinc-900 text-white"
+                    : "border-zinc-200 bg-white"
+                }`}
+              >
+                {project.name}
+              </button>
+            </li>
+          ))
+        )}
+      </ul>
+
+      <form className="grid gap-2" onSubmit={(event) => void handleCreateSession(event)}>
+        <label className="grid gap-1 text-sm">
+          새 회차 제목
+          <input
+            value={sessionTitle}
+            onChange={(event) => setSessionTitle(event.target.value)}
+            className="rounded-lg border border-zinc-300 px-3 py-2"
+            placeholder="예: 로그인 화면 개선"
+          />
+        </label>
+        <button
+          type="submit"
+          disabled={busy || !selectedProjectId}
+          className="rounded-lg border border-zinc-900 px-3 py-2 text-sm font-medium disabled:opacity-60"
+        >
+          회차 만들기
+        </button>
+      </form>
+
+      <ul className="space-y-2">
+        {projectSessions.length === 0 ? (
+          <li className="text-sm text-zinc-500">이 프로젝트의 회차가 없습니다.</li>
+        ) : (
+          projectSessions.map((session) => (
+            <li key={session.id}>
+              <button
+                type="button"
+                onClick={() => {
+                  void loadSession(session.id)
+                    .then(() => setMobileTab("meet"))
+                    .catch((caught: unknown) => {
+                      setError(
+                        caught instanceof Error
+                          ? caught.message
+                          : "회의를 읽지 못했습니다.",
+                      );
+                    });
+                }}
+                className={`w-full rounded-xl border px-3 py-2 text-left text-sm ${
+                  selectedSessionId === session.id
+                    ? "border-emerald-700 bg-emerald-50"
+                    : "border-zinc-200 bg-white"
+                }`}
+              >
+                <span className="font-medium">
+                  {session.round_number}회 · {session.title}
+                </span>
+                <span className="mt-1 block text-xs text-zinc-500">
+                  {STATUS_LABEL[session.status]}
+                </span>
+              </button>
+            </li>
+          ))
+        )}
+      </ul>
+
+      <div className="mt-auto rounded-xl border border-zinc-200 bg-white p-3">
+        <button
+          type="button"
+          onClick={() => void handleHealthCheck()}
+          disabled={checking}
+          className="text-sm underline disabled:opacity-60"
+        >
+          {checking ? "연결 점검 중..." : "3사 AI 연결 상태 점검"}
+        </button>
+        {health ? (
+          <ul className="mt-2 space-y-1 text-xs text-zinc-600">
+            {health.results.map((item) => (
+              <li key={item.provider}>
+                {item.provider}: {item.ok ? "성공" : `실패 · ${item.error ?? ""}`}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
+    </section>
+  );
+
+  const meetPanel = (
+    <section className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-4">
+      <div>
+        <p className="text-xs font-medium text-zinc-500">가운데 · 3사 회의실</p>
+        <h2 className="text-lg font-semibold">
+          {currentSession
+            ? `${currentSession.round_number}회 · ${currentSession.title}`
+            : "회의를 골라 주세요"}
+        </h2>
+      </div>
+
+      <label className="grid gap-1 text-sm">
+        안건
+        <textarea
+          value={agenda}
+          onChange={(event) => setAgenda(event.target.value)}
+          rows={4}
+          className="rounded-lg border border-zinc-300 px-3 py-2"
+          placeholder="이번에 논의할 목표와 조건을 적어 주세요."
+        />
+      </label>
+      <button
+        type="button"
+        disabled={busy || !selectedSessionId}
+        onClick={() => void runDiscuss("round1")}
+        className="rounded-lg bg-zinc-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+      >
+        {busy ? "진행 중..." : "1차 회의 시작"}
+      </button>
+
+      <div className="md:hidden">
+        <div className="flex gap-2">
+          {(["gemini", "chatgpt", "claude"] as OpinionTab[]).map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              onClick={() => setOpinionTab(tab)}
+              className={`rounded-full px-3 py-1 text-xs ${
+                opinionTab === tab
+                  ? "bg-zinc-900 text-white"
+                  : "bg-zinc-200 text-zinc-700"
+              }`}
+            >
+              {tab}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid gap-3 md:grid-cols-3">
+        {(["gemini", "chatgpt", "claude"] as OpinionTab[]).map((provider) => {
+          const opinion = round1Opinions[provider];
+          return (
+            <article
+              key={provider}
+              className={`rounded-xl border border-zinc-200 bg-white p-3 ${
+                opinionTab === provider ? "block" : "hidden md:block"
+              }`}
+            >
+              <h3 className="text-sm font-semibold">{PROVIDER_LABEL[provider]}</h3>
+              {opinion ? (
+                <>
+                  <p className="mt-2 whitespace-pre-wrap text-sm text-zinc-700">
+                    {opinion.content}
+                  </p>
+                  <p className="mt-2 text-xs text-zinc-500">
+                    입력 {opinion.input_tokens ?? "-"} · 출력{" "}
+                    {opinion.output_tokens ?? "-"} 토큰
+                  </p>
+                </>
+              ) : (
+                <p className="mt-2 text-sm text-zinc-500">아직 의견이 없습니다.</p>
+              )}
+            </article>
+          );
+        })}
+      </div>
+
+      <label className="grid gap-1 text-sm">
+        중간 개입 (방향 수정·추가 조건)
+        <textarea
+          value={feedback}
+          onChange={(event) => setFeedback(event.target.value)}
+          rows={3}
+          className="rounded-lg border border-zinc-300 px-3 py-2"
+          placeholder="1차 의견을 보고 고칠 방향을 적어 주세요."
+        />
+      </label>
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          disabled={busy || !selectedSessionId}
+          onClick={() => void runDiscuss("user_feedback")}
+          className="rounded-lg border border-zinc-900 px-4 py-2 text-sm font-medium disabled:opacity-60"
+        >
+          중간 개입 저장
+        </button>
+        <button
+          type="button"
+          disabled={busy || !selectedSessionId}
+          onClick={() => void runDiscuss("round2")}
+          className="rounded-lg bg-emerald-700 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+        >
+          최종 지시문 생성
+        </button>
+      </div>
+      {savedFeedback ? (
+        <p className="text-xs text-zinc-500">
+          저장된 중간 개입: {savedFeedback.content}
+        </p>
+      ) : null}
+
+      <article className="rounded-xl border border-zinc-200 bg-white p-3">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold">최종 지시문</h3>
           <button
             type="button"
-            onClick={() => void handleHealthCheck()}
-            disabled={checking}
-            className="mt-4 rounded-lg bg-zinc-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+            disabled={!finalPrompt}
+            onClick={() => void handleCopyPrompt()}
+            className="rounded-lg bg-zinc-900 px-3 py-1 text-xs font-medium text-white disabled:opacity-60"
           >
-            {checking ? "점검 중..." : "3사 AI 연결 상태 점검"}
+            원클릭 복사
           </button>
+        </div>
+        {finalPrompt ? (
+          <pre className="mt-2 whitespace-pre-wrap text-sm text-zinc-700">
+            {finalPrompt}
+          </pre>
+        ) : round2Message ? (
+          <p className="mt-2 whitespace-pre-wrap text-sm text-red-600">
+            {round2Message.content}
+          </p>
+        ) : (
+          <p className="mt-2 text-sm text-zinc-500">
+            아직 최종 지시문이 없습니다.
+          </p>
+        )}
+      </article>
+    </section>
+  );
 
-          {healthError ? (
-            <p className="mt-3 text-sm text-red-600">{healthError}</p>
-          ) : null}
+  const reviewPanel = (
+    <section className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-4">
+      <div>
+        <p className="text-xs font-medium text-zinc-500">오른쪽 · 검토실</p>
+        <h2 className="text-lg font-semibold">코드와 결과</h2>
+      </div>
+      <label className="grid gap-1 text-sm">
+        코드 컨텍스트 (고르거나 붙여 넣기)
+        <textarea
+          value={codeContext}
+          onChange={(event) => setCodeContext(event.target.value)}
+          rows={12}
+          className="rounded-lg border border-zinc-300 px-3 py-2 font-mono text-xs"
+          placeholder="관련 코드를 붙여 넣으세요. 파일에서 자동으로 모으는 기능은 다음 단계입니다."
+        />
+      </label>
+      <article className="rounded-xl border border-zinc-200 bg-white p-3">
+        <h3 className="text-sm font-semibold">최종 지시문 다시 보기</h3>
+        {finalPrompt ? (
+          <pre className="mt-2 whitespace-pre-wrap text-sm text-zinc-700">
+            {finalPrompt}
+          </pre>
+        ) : round2Message ? (
+          <p className="mt-2 whitespace-pre-wrap text-sm text-red-600">
+            {round2Message.content}
+          </p>
+        ) : (
+          <p className="mt-2 text-sm text-zinc-500">
+            최종 지시문이 준비되면 여기에서 다시 볼 수 있습니다.
+          </p>
+        )}
+      </article>
+    </section>
+  );
 
-          {health ? (
-            <ul className="mt-4 space-y-3">
-              {health.results.map((item) => (
-                <li
-                  key={item.provider}
-                  className="rounded-xl border border-zinc-200 px-4 py-3"
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="font-medium">
-                      {PROVIDER_LABEL[item.provider]}
-                    </span>
-                    <span
-                      className={
-                        item.ok
-                          ? "text-sm font-medium text-emerald-700"
-                          : "text-sm font-medium text-red-600"
-                      }
-                    >
-                      {item.ok ? "성공" : "실패"}
-                    </span>
-                  </div>
-                  <p className="mt-1 text-sm text-zinc-600">
-                    모델: {item.model} · 응답 시간: {item.durationMs}ms
-                  </p>
-                  {item.error ? (
-                    <p className="mt-1 text-sm text-red-600">{item.error}</p>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          ) : null}
-        </section>
+  return (
+    <div className="flex h-dvh flex-col bg-zinc-100 text-zinc-900">
+      <header className="border-b border-zinc-200 bg-white px-4 py-3">
+        <h1 className="text-lg font-semibold">3사 AI 합동 회의실</h1>
+        <p className="text-xs text-zinc-500">
+          Gemini는 구조, ChatGPT는 흐름, Claude는 구현과 최종 지시문을 맡습니다.
+        </p>
+      </header>
 
-        <section className="rounded-2xl border border-zinc-200 bg-white p-5 shadow-sm">
-          <h2 className="text-lg font-semibold">프로젝트 만들기</h2>
-          <form
-            className="mt-4 grid gap-3"
-            onSubmit={(event) => void handleCreate(event)}
+      {error ? (
+        <p className="border-b border-red-100 bg-red-50 px-4 py-2 text-sm text-red-700">
+          {error}
+        </p>
+      ) : null}
+
+      <div className="hidden min-h-0 flex-1 md:grid md:grid-cols-[240px_minmax(0,1fr)_280px]">
+        <aside className="min-h-0 border-r border-zinc-200 bg-zinc-50">
+          {listPanel}
+        </aside>
+        <main className="min-h-0 bg-white">{meetPanel}</main>
+        <aside className="min-h-0 border-l border-zinc-200 bg-zinc-50">
+          {reviewPanel}
+        </aside>
+      </div>
+
+      <div className="min-h-0 flex-1 md:hidden">
+        {mobileTab === "list" ? listPanel : null}
+        {mobileTab === "meet" ? meetPanel : null}
+        {mobileTab === "review" ? reviewPanel : null}
+      </div>
+
+      <nav className="grid grid-cols-3 border-t border-zinc-200 bg-white md:hidden">
+        {(
+          [
+            ["list", "목록"],
+            ["meet", "회의"],
+            ["review", "검토"],
+          ] as Array<[MobileTab, string]>
+        ).map(([tab, label]) => (
+          <button
+            key={tab}
+            type="button"
+            onClick={() => setMobileTab(tab)}
+            className={`py-3 text-sm ${
+              mobileTab === tab ? "font-semibold text-zinc-900" : "text-zinc-500"
+            }`}
           >
-            <label className="grid gap-1 text-sm">
-              프로젝트 이름
-              <input
-                required
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                className="rounded-lg border border-zinc-300 px-3 py-2"
-                placeholder="예: 예배관리 앱"
-              />
-            </label>
-            <label className="grid gap-1 text-sm">
-              저장소 주소
-              <input
-                value={repoUrl}
-                onChange={(event) => setRepoUrl(event.target.value)}
-                className="rounded-lg border border-zinc-300 px-3 py-2"
-                placeholder="https://github.com/example/repo"
-              />
-            </label>
-            <label className="grid gap-1 text-sm">
-              기본 브랜치
-              <input
-                value={defaultBranch}
-                onChange={(event) => setDefaultBranch(event.target.value)}
-                className="rounded-lg border border-zinc-300 px-3 py-2"
-                placeholder="main"
-              />
-            </label>
-            <label className="grid gap-1 text-sm">
-              맥미니 로컬 경로
-              <input
-                value={localPath}
-                onChange={(event) => setLocalPath(event.target.value)}
-                className="rounded-lg border border-zinc-300 px-3 py-2"
-                placeholder="/Users/you/projects/example"
-              />
-            </label>
-            {formError ? <p className="text-sm text-red-600">{formError}</p> : null}
-            <button
-              type="submit"
-              disabled={saving}
-              className="rounded-lg bg-zinc-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
-            >
-              {saving ? "저장 중..." : "프로젝트 저장"}
-            </button>
-          </form>
-        </section>
+            {label}
+          </button>
+        ))}
+      </nav>
 
-        <section className="rounded-2xl border border-zinc-200 bg-white p-5 shadow-sm">
-          <div className="flex items-center justify-between gap-3">
-            <h2 className="text-lg font-semibold">저장된 프로젝트</h2>
-            <button
-              type="button"
-              onClick={() => void loadProjects()}
-              className="text-sm text-zinc-600 underline"
-            >
-              목록 다시 읽기
-            </button>
-          </div>
-          {listError ? (
-            <p className="mt-3 text-sm text-red-600">{listError}</p>
-          ) : null}
-          {projects.length === 0 ? (
-            <p className="mt-3 text-sm text-zinc-500">
-              아직 저장된 프로젝트가 없습니다.
-            </p>
-          ) : (
-            <ul className="mt-4 space-y-3">
-              {projects.map((project) => (
-                <li
-                  key={project.id}
-                  className="rounded-xl border border-zinc-200 px-4 py-3"
-                >
-                  <p className="font-medium">{project.name}</p>
-                  <p className="mt-1 text-sm text-zinc-600">
-                    저장소: {project.repo_url || "없음"}
-                  </p>
-                  <p className="text-sm text-zinc-600">
-                    기본 브랜치: {project.default_branch || "없음"}
-                  </p>
-                  <p className="text-sm text-zinc-600">
-                    로컬 경로: {project.local_path || "없음"}
-                  </p>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-      </main>
+      {toast ? (
+        <div className="fixed bottom-16 left-1/2 z-20 -translate-x-1/2 rounded-full bg-zinc-900 px-4 py-2 text-sm text-white md:bottom-6">
+          {toast}
+        </div>
+      ) : null}
     </div>
   );
 }
