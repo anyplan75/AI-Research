@@ -25,6 +25,12 @@ export type AiCallResult = {
   error?: string;
 };
 
+/** 검토 때 함께 보내는 스크린샷입니다. */
+export type AiImageAttachment = {
+  mimeType: string;
+  dataBase64: string;
+};
+
 /** 오류 문구에서 키처럼 보이는 글자를 가립니다. */
 function safeErrorMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
@@ -55,15 +61,34 @@ function missingKeyResult(provider: AiProvider): AiCallResult {
 async function callGemini(
   systemPrompt: string,
   userPrompt: string,
+  images: AiImageAttachment[] = [],
 ): Promise<AiCallResult> {
   const apiKey = readEnvKey(AI_ENV_KEYS.gemini);
   if (!apiKey) return missingKeyResult("gemini");
 
   try {
     const ai = new GoogleGenAI({ apiKey });
+    // 글과 스크린샷을 함께 보냅니다. 이미지가 없으면 글만 보냅니다.
+    const contents =
+      images.length === 0
+        ? userPrompt
+        : [
+            {
+              role: "user",
+              parts: [
+                { text: userPrompt },
+                ...images.map((image) => ({
+                  inlineData: {
+                    mimeType: image.mimeType,
+                    data: image.dataBase64,
+                  },
+                })),
+              ],
+            },
+          ];
     const response = await ai.models.generateContent({
       model: AI_MODELS.gemini,
-      contents: userPrompt,
+      contents,
       config: {
         systemInstruction: systemPrompt,
         maxOutputTokens: DISCUSSION_MAX_OUTPUT_TOKENS,
@@ -107,16 +132,33 @@ async function callGemini(
 async function callChatgpt(
   systemPrompt: string,
   userPrompt: string,
+  images: AiImageAttachment[] = [],
 ): Promise<AiCallResult> {
   const apiKey = readEnvKey(AI_ENV_KEYS.chatgpt);
   if (!apiKey) return missingKeyResult("chatgpt");
 
   try {
     const client = new OpenAI({ apiKey });
+    const input =
+      images.length === 0
+        ? userPrompt
+        : [
+            {
+              role: "user" as const,
+              content: [
+                { type: "input_text" as const, text: userPrompt },
+                ...images.map((image) => ({
+                  type: "input_image" as const,
+                  image_url: `data:${image.mimeType};base64,${image.dataBase64}`,
+                  detail: "auto" as const,
+                })),
+              ],
+            },
+          ];
     const response = await client.responses.create({
       model: AI_MODELS.chatgpt,
       instructions: systemPrompt,
-      input: userPrompt,
+      input,
       max_output_tokens: DISCUSSION_MAX_OUTPUT_TOKENS,
     });
 
@@ -157,17 +199,36 @@ async function callChatgpt(
 async function callClaude(
   systemPrompt: string,
   userPrompt: string,
+  images: AiImageAttachment[] = [],
 ): Promise<AiCallResult> {
   const apiKey = readEnvKey(AI_ENV_KEYS.claude);
   if (!apiKey) return missingKeyResult("claude");
 
   try {
     const client = new Anthropic({ apiKey });
+    const content =
+      images.length === 0
+        ? userPrompt
+        : [
+            { type: "text" as const, text: userPrompt },
+            ...images.map((image) => ({
+              type: "image" as const,
+              source: {
+                type: "base64" as const,
+                media_type: image.mimeType as
+                  | "image/jpeg"
+                  | "image/png"
+                  | "image/gif"
+                  | "image/webp",
+                data: image.dataBase64,
+              },
+            })),
+          ];
     const response = await client.messages.create({
       model: AI_MODELS.claude,
       max_tokens: DISCUSSION_MAX_OUTPUT_TOKENS,
       system: systemPrompt,
-      messages: [{ role: "user", content: userPrompt }],
+      messages: [{ role: "user", content }],
     });
 
     const text = response.content
@@ -214,10 +275,11 @@ export async function callAiProvider(
   provider: AiProvider,
   systemPrompt: string,
   userPrompt: string,
+  images: AiImageAttachment[] = [],
 ): Promise<AiCallResult> {
-  if (provider === "gemini") return callGemini(systemPrompt, userPrompt);
-  if (provider === "chatgpt") return callChatgpt(systemPrompt, userPrompt);
-  return callClaude(systemPrompt, userPrompt);
+  if (provider === "gemini") return callGemini(systemPrompt, userPrompt, images);
+  if (provider === "chatgpt") return callChatgpt(systemPrompt, userPrompt, images);
+  return callClaude(systemPrompt, userPrompt, images);
 }
 
 /** 1차 회의: 세 모델을 동시에 호출합니다. */
@@ -231,5 +293,21 @@ export async function callAllProvidersRound1(input: {
     callGemini(input.geminiSystem, input.userPrompt),
     callChatgpt(input.chatgptSystem, input.userPrompt),
     callClaude(input.claudeSystem, input.userPrompt),
+  ]);
+}
+
+/** 합동 검토: 세 모델에 글과 스크린샷을 동시에 보냅니다. */
+export async function callAllProvidersReview(input: {
+  geminiSystem: string;
+  chatgptSystem: string;
+  claudeSystem: string;
+  userPrompt: string;
+  images?: AiImageAttachment[];
+}): Promise<AiCallResult[]> {
+  const images = input.images ?? [];
+  return Promise.all([
+    callGemini(input.geminiSystem, input.userPrompt, images),
+    callChatgpt(input.chatgptSystem, input.userPrompt, images),
+    callClaude(input.claudeSystem, input.userPrompt, images),
   ]);
 }

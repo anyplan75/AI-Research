@@ -31,6 +31,19 @@ type SessionDetail = {
   messages: Message[];
 };
 
+type TreeEntry = {
+  path: string;
+  blocked: boolean;
+  reason: string | null;
+  size: number | null;
+};
+
+type ScreenshotItem = {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+};
+
 const PROVIDER_LABEL: Record<OpinionTab, string> = {
   gemini: "Gemini · 구조 설계",
   chatgpt: "ChatGPT · 흐름·예외",
@@ -83,10 +96,18 @@ export default function MeetingRoomClient({
   const [opinionTab, setOpinionTab] = useState<OpinionTab>("gemini");
 
   const [projectName, setProjectName] = useState("");
+  const [repoUrl, setRepoUrl] = useState("");
+  const [defaultBranch, setDefaultBranch] = useState("main");
   const [sessionTitle, setSessionTitle] = useState("");
   const [agenda, setAgenda] = useState("");
   const [codeContext, setCodeContext] = useState("");
   const [feedback, setFeedback] = useState("");
+  const [tree, setTree] = useState<TreeEntry[]>([]);
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const [syncedAt, setSyncedAt] = useState<string | null>(null);
+  const [diffSummary, setDiffSummary] = useState("");
+  const [errorLog, setErrorLog] = useState("");
+  const [screenshots, setScreenshots] = useState<ScreenshotItem[]>([]);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -112,6 +133,22 @@ export default function MeetingRoomClient({
   const savedFeedback = latestMessage(messages, "user_feedback", "user");
   const round2Message = latestMessage(messages, "round2", "claude");
   const finalPrompt = currentSession?.final_prompt || "";
+  const reviewOpinions = {
+    gemini: latestMessage(messages, "review", "gemini"),
+    chatgpt: latestMessage(messages, "review", "chatgpt"),
+    claude: messages.filter(
+      (item) => item.stage === "review" && item.role === "claude",
+    ),
+  };
+  const selectedProject =
+    projects.find((item) => item.id === selectedProjectId) ?? null;
+
+  // 프로젝트를 고르면 마지막 동기화 시각과 파일 목록을 다시 읽습니다.
+  useEffect(() => {
+    if (!selectedProjectId) return;
+    void loadTree(selectedProjectId);
+    // 프로젝트 번호가 바뀔 때만 읽습니다.
+  }, [selectedProjectId]);
 
   // 처음 열 때 이미 고른 회차가 있으면 저장된 회의 내용을 불러옵니다.
   useEffect(() => {
@@ -189,15 +226,25 @@ export default function MeetingRoomClient({
       const response = await fetch("/api/projects", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: projectName }),
+        body: JSON.stringify({
+          name: projectName,
+          repo_url: repoUrl,
+          default_branch: defaultBranch,
+        }),
       });
       const data = (await response.json()) as { project?: Project; error?: string };
       if (!response.ok || !data.project) {
         throw new Error(data.error || "프로젝트를 저장하지 못했습니다.");
       }
       setProjectName("");
+      setRepoUrl("");
+      setDefaultBranch("main");
       await refreshLists();
       setSelectedProjectId(data.project.id);
+      setTree([]);
+      setSelectedPaths([]);
+      setSyncedAt(null);
+      setDiffSummary("");
     } catch (caught) {
       setError(
         caught instanceof Error ? caught.message : "프로젝트를 저장하지 못했습니다.",
@@ -304,6 +351,189 @@ export default function MeetingRoomClient({
     }
   }
 
+  async function loadTree(projectId: number) {
+    const [treeRes, syncRes] = await Promise.all([
+      fetch(`/api/projects/${projectId}/tree`),
+      fetch(`/api/projects/${projectId}/sync`),
+    ]);
+    const syncData = (await syncRes.json()) as {
+      syncedAt?: string | null;
+      error?: string;
+    };
+    if (syncRes.ok) setSyncedAt(syncData.syncedAt ?? null);
+
+    const treeData = (await treeRes.json()) as {
+      files?: TreeEntry[];
+      syncedAt?: string | null;
+      error?: string;
+    };
+    if (!treeRes.ok) {
+      setTree([]);
+      return;
+    }
+    setTree(treeData.files ?? []);
+    if (treeData.syncedAt) setSyncedAt(treeData.syncedAt);
+  }
+
+  async function handleSyncCode() {
+    if (!selectedProjectId) {
+      setError("먼저 프로젝트를 골라 주세요.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      const response = await fetch(`/api/projects/${selectedProjectId}/sync`, {
+        method: "POST",
+      });
+      const data = (await response.json()) as {
+        syncedAt?: string;
+        error?: string;
+      };
+      if (!response.ok) {
+        throw new Error(data.error || "코드를 불러오지 못했습니다.");
+      }
+      setSyncedAt(data.syncedAt ?? new Date().toISOString());
+      await loadTree(selectedProjectId);
+      await refreshLists();
+    } catch (caught) {
+      setError(
+        caught instanceof Error ? caught.message : "코드를 불러오지 못했습니다.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function applySelectedFiles(paths: string[]) {
+    setSelectedPaths(paths);
+    if (!selectedProjectId || paths.length === 0) {
+      return;
+    }
+    try {
+      const response = await fetch(`/api/projects/${selectedProjectId}/files`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paths }),
+      });
+      const data = (await response.json()) as {
+        files?: Array<{
+          path: string;
+          blocked: boolean;
+          reason: string | null;
+          content: string | null;
+        }>;
+        error?: string;
+      };
+      if (!response.ok) {
+        throw new Error(data.error || "파일 내용을 읽지 못했습니다.");
+      }
+      const chunks = (data.files ?? []).map((file) => {
+        if (file.blocked || !file.content) {
+          return `## ${file.path}\n(차단됨: ${file.reason ?? "내용 없음"})`;
+        }
+        return `## ${file.path}\n${file.content}`;
+      });
+      setCodeContext(chunks.join("\n\n"));
+    } catch (caught) {
+      setError(
+        caught instanceof Error ? caught.message : "파일 내용을 읽지 못했습니다.",
+      );
+    }
+  }
+
+  async function handleLoadDiff() {
+    if (!selectedProjectId) {
+      setError("먼저 프로젝트를 골라 주세요.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      const response = await fetch(`/api/projects/${selectedProjectId}/diff`);
+      const data = (await response.json()) as { diff?: string; error?: string };
+      if (!response.ok) {
+        throw new Error(data.error || "변경 내역을 읽지 못했습니다.");
+      }
+      setDiffSummary(data.diff ?? "");
+    } catch (caught) {
+      setError(
+        caught instanceof Error ? caught.message : "변경 내역을 읽지 못했습니다.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleScreenshotChange(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    const next: ScreenshotItem[] = [];
+    for (const file of Array.from(files).slice(0, 3)) {
+      const dataBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result ?? "");
+          const comma = result.indexOf(",");
+          resolve(comma >= 0 ? result.slice(comma + 1) : result);
+        };
+        reader.onerror = () => reject(new Error("이미지를 읽지 못했습니다."));
+        reader.readAsDataURL(file);
+      });
+      next.push({
+        name: file.name,
+        mimeType: file.type || "image/png",
+        dataBase64,
+      });
+    }
+    setScreenshots(next);
+  }
+
+  async function handleReview() {
+    if (!selectedSessionId) {
+      setError("먼저 왼쪽에서 회의를 만들거나 골라 주세요.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      const response = await fetch(`/api/sessions/${selectedSessionId}/review`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          errorLog,
+          codeContext,
+          screenshots: screenshots.map((item) => ({
+            mimeType: item.mimeType,
+            dataBase64: item.dataBase64,
+          })),
+        }),
+      });
+      const data = (await response.json()) as SessionDetail & {
+        error?: string;
+        results?: Array<{ provider: string; ok: boolean; error?: string }>;
+      };
+      if (data.session) {
+        setCurrentSession(data.session);
+        setMessages(data.messages ?? []);
+        await refreshLists();
+      }
+      if (!response.ok) {
+        const detail =
+          data.results
+            ?.filter((item) => !item.ok && item.error)
+            .map((item) => `${item.provider}: ${item.error}`)
+            .join(" / ") || data.error;
+        throw new Error(detail || "합동 검토에 실패했습니다.");
+      }
+    } catch (caught) {
+      setError(
+        caught instanceof Error ? caught.message : "합동 검토에 실패했습니다.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleHealthCheck() {
     setChecking(true);
     setError(null);
@@ -341,6 +571,24 @@ export default function MeetingRoomClient({
             onChange={(event) => setProjectName(event.target.value)}
             className="rounded-lg border border-zinc-300 px-3 py-2"
             placeholder="예: 예배관리 앱"
+          />
+        </label>
+        <label className="grid gap-1 text-sm">
+          저장소 주소
+          <input
+            value={repoUrl}
+            onChange={(event) => setRepoUrl(event.target.value)}
+            className="rounded-lg border border-zinc-300 px-3 py-2"
+            placeholder="https://github.com/owner/repo"
+          />
+        </label>
+        <label className="grid gap-1 text-sm">
+          기본 브랜치
+          <input
+            value={defaultBranch}
+            onChange={(event) => setDefaultBranch(event.target.value)}
+            className="rounded-lg border border-zinc-300 px-3 py-2"
+            placeholder="main"
           />
         </label>
         <button
@@ -604,17 +852,160 @@ export default function MeetingRoomClient({
       <div>
         <p className="text-xs font-medium text-zinc-500">오른쪽 · 검토실</p>
         <h2 className="text-lg font-semibold">코드와 결과</h2>
+        <p className="mt-1 text-xs text-zinc-500">
+          {selectedProject
+            ? selectedProject.repo_url || "저장소 주소가 없습니다."
+            : "프로젝트를 골라 주세요."}
+        </p>
       </div>
+
+      <div className="grid gap-2">
+        <button
+          type="button"
+          disabled={busy || !selectedProjectId}
+          onClick={() => void handleSyncCode()}
+          className="rounded-lg bg-zinc-900 px-3 py-2 text-sm font-medium text-white disabled:opacity-60"
+        >
+          최신 코드 불러오기
+        </button>
+        <p className="text-xs text-zinc-500">
+          마지막 동기화 시각:{" "}
+          {syncedAt
+            ? new Date(syncedAt).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" })
+            : "아직 없음"}
+        </p>
+      </div>
+
+      <div className="rounded-xl border border-zinc-200 bg-white p-3">
+        <h3 className="text-sm font-semibold">참고 파일 선택</h3>
+        {tree.length === 0 ? (
+          <p className="mt-2 text-xs text-zinc-500">
+            최신 코드를 불러오면 파일 목록이 여기에 나옵니다.
+          </p>
+        ) : (
+          <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto text-xs">
+            {tree.map((file) => (
+              <li key={file.path} className="flex items-start gap-2">
+                {file.blocked || file.path.endsWith("/") ? (
+                  <span className="text-red-600">차단</span>
+                ) : (
+                  <input
+                    type="checkbox"
+                    checked={selectedPaths.includes(file.path)}
+                    onChange={(event) => {
+                      const next = event.target.checked
+                        ? [...selectedPaths, file.path]
+                        : selectedPaths.filter((item) => item !== file.path);
+                      void applySelectedFiles(next);
+                    }}
+                  />
+                )}
+                <span className={file.blocked ? "text-zinc-400" : ""}>
+                  {file.path}
+                  {file.blocked && file.reason ? ` · ${file.reason}` : ""}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
       <label className="grid gap-1 text-sm">
         코드 컨텍스트 (고르거나 붙여 넣기)
         <textarea
           value={codeContext}
           onChange={(event) => setCodeContext(event.target.value)}
-          rows={12}
+          rows={8}
           className="rounded-lg border border-zinc-300 px-3 py-2 font-mono text-xs"
-          placeholder="관련 코드를 붙여 넣으세요. 파일에서 자동으로 모으는 기능은 다음 단계입니다."
+          placeholder="관련 코드를 붙여 넣거나, 위에서 파일을 체크하세요."
         />
       </label>
+
+      <button
+        type="button"
+        disabled={busy || !selectedProjectId}
+        onClick={() => void handleLoadDiff()}
+        className="rounded-lg border border-zinc-900 px-3 py-2 text-sm font-medium disabled:opacity-60"
+      >
+        최근 변경 내역(Diff) 불러오기
+      </button>
+      {diffSummary ? (
+        <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-xl border border-zinc-200 bg-white p-3 text-xs">
+          {diffSummary}
+        </pre>
+      ) : null}
+
+      <label className="grid gap-1 text-sm">
+        오류 로그 붙여넣기
+        <textarea
+          value={errorLog}
+          onChange={(event) => setErrorLog(event.target.value)}
+          rows={4}
+          className="rounded-lg border border-zinc-300 px-3 py-2 font-mono text-xs"
+          placeholder="실행 중 나온 오류 문구를 붙여 넣으세요."
+        />
+      </label>
+
+      <label className="grid gap-1 text-sm">
+        스크린샷 이미지 첨부
+        <input
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          multiple
+          onChange={(event) => void handleScreenshotChange(event.target.files)}
+        />
+      </label>
+      {screenshots.length > 0 ? (
+        <p className="text-xs text-zinc-500">
+          첨부됨: {screenshots.map((item) => item.name).join(", ")}
+        </p>
+      ) : null}
+
+      <button
+        type="button"
+        disabled={busy || !selectedSessionId}
+        onClick={() => void handleReview()}
+        className="rounded-lg bg-emerald-700 px-3 py-2 text-sm font-medium text-white disabled:opacity-60"
+      >
+        결과 합동 검토 시작
+      </button>
+
+      {reviewOpinions.gemini || reviewOpinions.chatgpt || reviewOpinions.claude.length > 0 ? (
+        <div className="grid gap-2">
+          {(["gemini", "chatgpt"] as const).map((provider) => {
+            const opinion = reviewOpinions[provider];
+            return opinion ? (
+              <article
+                key={provider}
+                className="rounded-xl border border-zinc-200 bg-white p-3"
+              >
+                <h3 className="text-sm font-semibold">{PROVIDER_LABEL[provider]} 검토</h3>
+                <p className="mt-2 whitespace-pre-wrap text-xs text-zinc-700">
+                  {opinion.content}
+                </p>
+                <p className="mt-2 text-xs text-zinc-500">
+                  입력 {opinion.input_tokens ?? "-"} · 출력 {opinion.output_tokens ?? "-"} 토큰
+                </p>
+              </article>
+            ) : null;
+          })}
+          {reviewOpinions.claude.map((opinion) => (
+            <article
+              key={opinion.id}
+              className="rounded-xl border border-zinc-200 bg-white p-3"
+            >
+              <h3 className="text-sm font-semibold">Claude 검토</h3>
+              <p className="mt-2 whitespace-pre-wrap text-xs text-zinc-700">
+                {opinion.content}
+              </p>
+              <p className="mt-2 text-xs text-zinc-500">
+                입력 {opinion.input_tokens ?? "-"} · 출력 {opinion.output_tokens ?? "-"} 토큰
+              </p>
+            </article>
+          ))}
+        </div>
+      ) : null}
+
       <article className="rounded-xl border border-zinc-200 bg-white p-3">
         <h3 className="text-sm font-semibold">최종 지시문 다시 보기</h3>
         {finalPrompt ? (
@@ -649,7 +1040,7 @@ export default function MeetingRoomClient({
         </p>
       ) : null}
 
-      <div className="hidden min-h-0 flex-1 md:grid md:grid-cols-[240px_minmax(0,1fr)_280px]">
+      <div className="hidden min-h-0 flex-1 md:grid md:grid-cols-[240px_minmax(0,1fr)_360px]">
         <aside className="min-h-0 border-r border-zinc-200 bg-zinc-50">
           {listPanel}
         </aside>
