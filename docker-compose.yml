@@ -20,3 +20,5 @@ services:
     volumes:
       - ./data:/app/data
       - ./.mirror-repos:/app/.mirror-repos
+      # 로컬 폴더 직접 연결이 맥미니의 Dev 경로를 그대로 읽게 합니다.
+      - /Users/anyplan/Dev:/Users/anyplan/Dev:ro
