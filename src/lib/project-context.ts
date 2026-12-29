@@ -209,6 +209,33 @@ function scanProjectTree(rootDir: string): ScanResult {
   return { fileCount, totalBytes, treeLines };
 }
 
+/**
+ * 폴더만 보고 구조와 핵심 문서 이름을 모읍니다.
+ * DB에는 저장하지 않고, 비밀 파일 내용은 읽지 않습니다.
+ */
+export function inspectFolderContext(rootDir: string): {
+  fileCount: number;
+  totalBytes: number;
+  treePreview: string;
+  coreDocNames: string[];
+} {
+  const scan = scanProjectTree(rootDir);
+  const treePreview = scan.treeLines.join("\n");
+  const coreDocNames: string[] = [];
+  for (const name of CORE_DOC_NAMES) {
+    if (name === "README" && coreDocNames.includes("README.md")) continue;
+    // 핵심 문서가 있는지만 보고, 본문은 일괄 점검 결과에 넣지 않습니다.
+    const content = readCoreDoc(rootDir, name);
+    if (content) coreDocNames.push(name);
+  }
+  return {
+    fileCount: scan.fileCount,
+    totalBytes: scan.totalBytes,
+    treePreview,
+    coreDocNames,
+  };
+}
+
 /** 핵심 문서 하나를 읽고, 5KB가 넘으면 앞부분만 남깁니다. */
 function readCoreDoc(rootDir: string, relativePath: string): string | null {
   const filter = inspectRelativePath(relativePath);
