@@ -64,6 +64,22 @@ type ProjectContextView = {
   collectedAt: string | null;
 };
 
+type DevInspectItem = {
+  name: string;
+  ok: boolean;
+  summary: string;
+  details: string[];
+  error: string | null;
+};
+
+type DevInspectReport = {
+  checkedAt: string;
+  total: number;
+  okCount: number;
+  failCount: number;
+  results: DevInspectItem[];
+};
+
 type ScreenshotItem = {
   name: string;
   mimeType: string;
@@ -285,6 +301,9 @@ export default function MeetingRoomClient({
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
+  const [inspectingDev, setInspectingDev] = useState(false);
+  const [devInspect, setDevInspect] = useState<DevInspectReport | null>(null);
+  const [devInspectOpen, setDevInspectOpen] = useState(false);
   const [grokStarting, setGrokStarting] = useState(false);
   const [health, setHealth] = useState<AiHealthReport | null>(null);
   const [workStatus, setWorkStatus] = useState<{
@@ -1381,6 +1400,38 @@ export default function MeetingRoomClient({
     }
   }
 
+  /** Dev 안의 프로젝트를 읽기만 해서 한 번에 점검합니다. */
+  async function handleDevInspect() {
+    setInspectingDev(true);
+    setError(null);
+    showWorking("Dev 프로젝트 점검 중");
+    try {
+      const response = await fetch("/api/dev-projects/inspect", { method: "POST" });
+      const data = (await response.json()) as DevInspectReport & { error?: string };
+      if (!response.ok) {
+        throw new Error(data.error || "Dev 프로젝트를 점검하지 못했습니다.");
+      }
+      setDevInspect(data);
+      setDevInspectOpen(true);
+      if (data.failCount > 0) {
+        showFailed(
+          `Dev 프로젝트 ${data.total}개 중 ${data.failCount}개를 점검하지 못했습니다. 나머지 결과는 화면에 있습니다.`,
+        );
+      } else {
+        showDone(`Dev 프로젝트 ${data.okCount}개 점검을 마쳤습니다.`);
+      }
+    } catch (caught) {
+      const message =
+        caught instanceof Error
+          ? caught.message
+          : "Dev 프로젝트를 점검하지 못했습니다.";
+      setError(message);
+      showFailed(message);
+    } finally {
+      setInspectingDev(false);
+    }
+  }
+
   const listPanel = (
     <section className="flex h-full min-h-0 flex-col gap-5 overflow-y-auto p-5">
       <div>
@@ -1554,8 +1605,29 @@ export default function MeetingRoomClient({
       <div className={`mt-auto ${CARD} p-4`}>
         <button
           type="button"
+          onClick={() => void handleDevInspect()}
+          disabled={inspectingDev || checking}
+          className="mb-3 block text-sm text-blue-300 underline disabled:opacity-60"
+        >
+          {inspectingDev ? "Dev 프로젝트 점검 중" : "Dev 프로젝트 한 번에 점검"}
+        </button>
+        {devInspect ? (
+          <button
+            type="button"
+            onClick={() => setDevInspectOpen(true)}
+            className="mb-3 block text-left text-xs text-[#8B949E] underline"
+          >
+            최근 점검: 성공 {devInspect.okCount} · 실패 {devInspect.failCount}
+          </button>
+        ) : (
+          <p className="mb-3 text-xs text-[#8B949E]">
+            Dev 안의 폴더를 읽기만 해서 구조, 보안 필터, 동기화 기록을 봅니다.
+          </p>
+        )}
+        <button
+          type="button"
           onClick={() => void handleHealthCheck()}
-          disabled={checking}
+          disabled={checking || inspectingDev}
           className="text-sm text-blue-300 underline disabled:opacity-60"
         >
           {checking ? "연결 점검 중" : "3사 AI 연결 상태 점검"}
@@ -2395,6 +2467,51 @@ export default function MeetingRoomClient({
 
             <div className="flex justify-end">
               <button type="button" className={BTN_GHOST} onClick={() => setProjectModalOpen(false)}>
+                닫기
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {devInspectOpen && devInspect ? (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4">
+          <div className={`${CARD} grid max-h-[85vh] w-full max-w-2xl gap-4 overflow-hidden p-5`}>
+            <h2 className="text-lg font-semibold">Dev 프로젝트 점검 결과</h2>
+            <p className="text-sm text-[#8B949E]">
+              프로젝트 {devInspect.total}개 중 성공 {devInspect.okCount}개, 실패{" "}
+              {devInspect.failCount}개입니다. 코드는 바꾸지 않았습니다.
+            </p>
+            <ul className="max-h-[55vh] space-y-3 overflow-y-auto pr-1">
+              {devInspect.results.map((item) => (
+                <li
+                  key={item.name}
+                  className={`rounded-xl border px-3 py-3 ${
+                    item.ok
+                      ? "border-[#2A313C] bg-[#0F1117]"
+                      : "border-red-500/30 bg-red-500/10"
+                  }`}
+                >
+                  <p className="text-sm font-medium">{item.name}</p>
+                  <p className={`mt-1 text-xs ${item.ok ? "text-[#C9D1D9]" : "text-red-300"}`}>
+                    {item.ok ? item.summary : item.error || item.summary}
+                  </p>
+                  {item.ok ? (
+                    <ul className="mt-2 space-y-1 text-xs text-[#8B949E]">
+                      {item.details.map((detail) => (
+                        <li key={detail}>{detail}</li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                className={BTN_GHOST}
+                onClick={() => setDevInspectOpen(false)}
+              >
                 닫기
               </button>
             </div>

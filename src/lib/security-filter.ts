@@ -18,6 +18,7 @@ const BLOCKED_DIR_NAMES = new Set([
   "data",
   ".derivedData",
   "build",
+  "EXE",
 ]);
 
 export type FileFilterResult = {
