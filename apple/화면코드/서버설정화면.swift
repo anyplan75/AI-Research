@@ -12,7 +12,7 @@ struct ServerSettingsView: View {
         NavigationStack {
             Form {
                 Section("지금 연결할 주소") {
-                    TextField("http://맥미니주소:3456", text: $draft)
+                    TextField("http://맥미니주소:43800", text: $draft)
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)

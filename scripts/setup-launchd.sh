@@ -3,7 +3,7 @@
 # 사용법: ./scripts/setup-launchd.sh
 # 재부팅·로그인 뒤 자동으로 켜지고, 서버가 죽으면 launchd가 다시 켭니다(KeepAlive).
 # 이 폴더에서 손으로 켠 서버는 새 서버를 올리기 직전에 끕니다.
-# 포트 3456을 Docker 등 다른 프로그램이 쓰면 끄지 않고, 그 사실만 알린 뒤 멈춥니다.
+# 포트 43800을 Docker 등 다른 프로그램이 쓰면 끄지 않고, 그 사실만 알린 뒤 멈춥니다.
 
 set -euo pipefail
 
@@ -23,12 +23,12 @@ npm run build
 launchctl bootout "gui/$(id -u)/${LABEL}" >/dev/null 2>&1 || true
 sleep 1
 
-# 3456을 누가 쓰는지 확인합니다.
+# 43800을 누가 쓰는지 확인합니다.
 # 이 폴더에서 손으로 켠 회의실 서버(npm start)만 끄고, Docker 등 다른 프로그램이면 멈춥니다.
-for PID in $(lsof -nP -tiTCP:3456 -sTCP:LISTEN 2>/dev/null || true); do
+for PID in $(lsof -nP -tiTCP:43800 -sTCP:LISTEN 2>/dev/null || true); do
   PID_CWD="$(lsof -a -p "${PID}" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)"
   if [ "${PID_CWD}" != "${ROOT_DIR}" ]; then
-    echo "포트 3456을 이 폴더 밖의 프로그램(pid ${PID})이 쓰고 있습니다. Docker 등이 켜져 있을 수 있습니다."
+    echo "포트 43800을 이 폴더 밖의 프로그램(pid ${PID})이 쓰고 있습니다. Docker 등이 켜져 있을 수 있습니다."
     echo "사용자 확인 없이 Docker를 끄지 않습니다. launchd 등록을 멈춥니다."
     exit 2
   fi
@@ -41,11 +41,11 @@ for PID in $(lsof -nP -tiTCP:3456 -sTCP:LISTEN 2>/dev/null || true); do
 done
 
 for _ in $(seq 1 20); do
-  lsof -nP -iTCP:3456 -sTCP:LISTEN >/dev/null 2>&1 || break
+  lsof -nP -iTCP:43800 -sTCP:LISTEN >/dev/null 2>&1 || break
   sleep 0.5
 done
-if lsof -nP -iTCP:3456 -sTCP:LISTEN >/dev/null 2>&1; then
-  echo "포트 3456이 비지 않습니다. launchd 등록을 멈춥니다."
+if lsof -nP -iTCP:43800 -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "포트 43800이 비지 않습니다. launchd 등록을 멈춥니다."
   exit 2
 fi
 
@@ -85,7 +85,7 @@ cat > "${PLIST_PATH}" <<EOF
     <key>NODE_ENV</key>
     <string>production</string>
     <key>PORT</key>
-    <string>3456</string>
+    <string>43800</string>
     <key>HOSTNAME</key>
     <string>0.0.0.0</string>
   </dict>
