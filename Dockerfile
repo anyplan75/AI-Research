@@ -21,9 +21,9 @@ RUN npm run build
 
 ENV NODE_ENV=production
 ENV HOSTNAME=0.0.0.0
-ENV PORT=3456
+ENV PORT=43800
 
-EXPOSE 3456
+EXPOSE 43800
 
-# 컨테이너 안에서도 0.0.0.0:3456으로 엽니다.
+# 컨테이너 안에서도 0.0.0.0:43800으로 엽니다.
 CMD ["npm", "run", "start"]

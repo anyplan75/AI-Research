@@ -7,12 +7,12 @@ final class ServerSettings: ObservableObject {
     static let storageKey = "meetingRoom.serverURL"
 
     // 아이폰 시뮬레이터의 localhost는 맥미니가 아니라서, Tailscale 이름을 기본값으로 둡니다.
-    static let defaultURLString = "http://juns-macmini.tail894959.ts.net:3456"
+    static let defaultURLString = "http://juns-macmini.tail894959.ts.net:43800"
 
     static let presets: [(title: String, url: String)] = [
-        ("Tailscale 이름", "http://juns-macmini.tail894959.ts.net:3456"),
-        ("Tailscale 주소", "http://100.64.193.121:3456"),
-        ("맥미니 안", "http://127.0.0.1:3456"),
+        ("Tailscale 이름", "http://juns-macmini.tail894959.ts.net:43800"),
+        ("Tailscale 주소", "http://100.64.193.121:43800"),
+        ("맥미니 안", "http://127.0.0.1:43800"),
     ]
 
     @Published var urlString: String
@@ -57,7 +57,7 @@ final class ServerSettings: ObservableObject {
             return nil
         }
         if components.port == nil, scheme == "http" {
-            components.port = 3456
+            components.port = 43800
         }
         if components.path.isEmpty {
             components.path = "/"

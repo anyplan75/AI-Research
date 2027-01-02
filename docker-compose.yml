@@ -10,10 +10,10 @@ services:
     platform: linux/arm64
     restart: unless-stopped
     ports:
-      - "3456:3456"
+      - "43800:43800"
     environment:
       HOSTNAME: "0.0.0.0"
-      PORT: "3456"
+      PORT: "43800"
       NODE_ENV: production
     env_file:
       - .env.local
